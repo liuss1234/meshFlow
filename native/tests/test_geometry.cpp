@@ -622,6 +622,30 @@ void test_multi_region_plan() {
   const auto parsed = meshflow::parse_recipe(plan.recipe_json);
   expect(parsed.regions.size() == 2 && parsed.interfaces.size() == 1,
          "multi-region: recipe parses with two regions and one interface");
+
+  // 三实体链式接触：中间实体两侧各有一个交界面，验证多对配对与 walls 排除。
+  const std::filesystem::path chain_path = directory / "three_boxes.brep";
+  BRep_Builder chain_builder;
+  TopoDS_Compound chain;
+  chain_builder.MakeCompound(chain);
+  chain_builder.Add(chain, BRepPrimAPI_MakeBox(gp_Pnt(-10, 0, 0), gp_Pnt(0, 10, 10)).Shape());
+  chain_builder.Add(chain, BRepPrimAPI_MakeBox(gp_Pnt(0, 0, 0), gp_Pnt(10, 10, 10)).Shape());
+  chain_builder.Add(chain, BRepPrimAPI_MakeBox(gp_Pnt(10, 0, 0), gp_Pnt(20, 10, 10)).Shape());
+  expect(BRepTools::Write(chain, chain_path.string().c_str()), "multi-region: write chain");
+  const auto chain_model = meshflow::load_geometry(chain_path, "mm");
+  const auto chain_regions = meshflow::split_solid_models(chain_model);
+  const auto chain_plan = meshflow::plan_multi_region(
+      chain_regions, {"left", "middle", "right"}, chain_path.string(), "mm");
+  expect(chain_plan.interfaces.size() == 2, "multi-region: chain has two interfaces");
+  if (chain_plan.interfaces.size() == 2) {
+    expect(std::abs(chain_plan.interfaces[0].area - 100.0) < 1e-6 &&
+           std::abs(chain_plan.interfaces[1].area - 100.0) < 1e-6 &&
+           chain_plan.interfaces[0].region_a == "left" &&
+           chain_plan.interfaces[0].region_b == "middle" &&
+           chain_plan.interfaces[1].region_a == "middle" &&
+           chain_plan.interfaces[1].region_b == "right",
+           "multi-region: chain interfaces connect left-middle and middle-right");
+  }
   std::filesystem::remove_all(directory);
 }
 

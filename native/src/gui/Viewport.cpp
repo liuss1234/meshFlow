@@ -86,6 +86,43 @@ bool ray_triangle(const QVector3D& origin, const QVector3D& direction, const QVe
   return true;
 }
 
+// 2D 分离轴（SAT）判定屏幕空间三角形与轴对齐矩形是否相交，
+// 用于框选时排除“组包围盒与选框重叠但三角形实际不在框内”的误选。
+bool triangle_intersects_rect(const QPointF triangle[3], const QRectF& rect) {
+  const QPointF corners[4] = {rect.topLeft(), rect.topRight(), rect.bottomRight(),
+                              rect.bottomLeft()};
+  auto separated = [&](const QPointF& axis) {
+    if (axis.x() == 0.0 && axis.y() == 0.0) {
+      return false;
+    }
+    double min_triangle = QPointF::dotProduct(triangle[0], axis);
+    double max_triangle = min_triangle;
+    for (int i = 1; i < 3; ++i) {
+      const double value = QPointF::dotProduct(triangle[i], axis);
+      min_triangle = std::min(min_triangle, value);
+      max_triangle = std::max(max_triangle, value);
+    }
+    double min_rect = QPointF::dotProduct(corners[0], axis);
+    double max_rect = min_rect;
+    for (int i = 1; i < 4; ++i) {
+      const double value = QPointF::dotProduct(corners[i], axis);
+      min_rect = std::min(min_rect, value);
+      max_rect = std::max(max_rect, value);
+    }
+    return max_triangle < min_rect || max_rect < min_triangle;
+  };
+  if (separated(QPointF(1.0, 0.0)) || separated(QPointF(0.0, 1.0))) {
+    return false;
+  }
+  for (int i = 0; i < 3; ++i) {
+    const QPointF edge = triangle[(i + 1) % 3] - triangle[i];
+    if (separated(QPointF(-edge.y(), edge.x()))) {
+      return false;
+    }
+  }
+  return true;
+}
+
 }  // namespace
 
 Viewport::Viewport(QWidget* parent) : QOpenGLWidget(parent) {
@@ -893,6 +930,16 @@ std::vector<int> Viewport::groupsInRect(const QRect& rect) const {
   }
   const QRectF selection(QRectF(rect).normalized());
   const QMatrix4x4 mvp = projectionMatrix() * viewMatrix();
+  const float view_width = static_cast<float>(width());
+  const float view_height = static_cast<float>(height());
+  auto project = [&](const meshflow::Vec3& point, QPointF* out) {
+    const QVector4D clip = mvp * QVector4D(static_cast<float>(point.x), static_cast<float>(point.y),
+                                           static_cast<float>(point.z), 1.0f);
+    if (clip.w() <= 1e-9f) return false;
+    *out = QPointF((clip.x() / clip.w() * 0.5f + 0.5f) * view_width,
+                   (0.5f - clip.y() / clip.w() * 0.5f) * view_height);
+    return true;
+  };
   for (std::size_t group = 0; group < group_bounds_.size(); ++group) {
     if (isGroupHidden(static_cast<int>(group))) continue;
     const auto& bounds = group_bounds_[group];
@@ -907,14 +954,47 @@ std::vector<int> Viewport::groupsInRect(const QRect& rect) const {
                                              corner & 2 ? bounds.max[1] : bounds.min[1],
                                              corner & 4 ? bounds.max[2] : bounds.min[2], 1.0f);
       if (clip.w() <= 1e-9f) { visible = false; break; }
-      const float x = (clip.x() / clip.w() * 0.5f + 0.5f) * static_cast<float>(width());
-      const float y = (0.5f - clip.y() / clip.w() * 0.5f) * static_cast<float>(height());
+      const float x = (clip.x() / clip.w() * 0.5f + 0.5f) * view_width;
+      const float y = (0.5f - clip.y() / clip.w() * 0.5f) * view_height;
       min_x = std::min(min_x, x); max_x = std::max(max_x, x);
       min_y = std::min(min_y, y); max_y = std::max(max_y, y);
     }
     if (!visible) continue;
     const QRectF projected(min_x, min_y, max_x - min_x, max_y - min_y);
-    if (projected.intersects(selection)) result.push_back(static_cast<int>(group));
+    if (!projected.intersects(selection)) continue;
+    // 组包围盒完全落入选框时直接选中，无需逐三角形测试。
+    if (selection.contains(projected) ||
+        group >= group_triangles_.size()) {
+      result.push_back(static_cast<int>(group));
+      continue;
+    }
+    bool hit = false;
+    for (int index : group_triangles_[group]) {
+      const auto& triangle = content_.triangles[static_cast<std::size_t>(index)];
+      QPointF projected_triangle[3];
+      if (!project( content_.points[static_cast<std::size_t>(triangle.nodes[0])], &projected_triangle[0]) ||
+          !project(content_.points[static_cast<std::size_t>(triangle.nodes[1])], &projected_triangle[1]) ||
+          !project(content_.points[static_cast<std::size_t>(triangle.nodes[2])], &projected_triangle[2])) {
+        continue;
+      }
+      const double tri_min_x = std::min({projected_triangle[0].x(), projected_triangle[1].x(),
+                                         projected_triangle[2].x()});
+      const double tri_max_x = std::max({projected_triangle[0].x(), projected_triangle[1].x(),
+                                         projected_triangle[2].x()});
+      const double tri_min_y = std::min({projected_triangle[0].y(), projected_triangle[1].y(),
+                                         projected_triangle[2].y()});
+      const double tri_max_y = std::max({projected_triangle[0].y(), projected_triangle[1].y(),
+                                         projected_triangle[2].y()});
+      if (tri_max_x < selection.left() || tri_min_x > selection.right() ||
+          tri_max_y < selection.top() || tri_min_y > selection.bottom()) {
+        continue;
+      }
+      if (triangle_intersects_rect(projected_triangle, selection)) {
+        hit = true;
+        break;
+      }
+    }
+    if (hit) result.push_back(static_cast<int>(group));
   }
   std::sort(result.begin(), result.end());
   return result;

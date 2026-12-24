@@ -226,6 +226,43 @@ int main(int argc, char** argv) {
   expect(viewport.selectedGroups().empty(), "hiding a selected group drops it from selection");
   const std::vector<int> after_hide = viewport.groupsInRect(QRect(100, 100, 600, 400));
   expect(after_hide == std::vector<int>({0}), "box selection skips hidden groups");
+  viewport.setSelectedGroups({0, 1});
+  expect(viewport.selectedGroups() == std::vector<int>({0}),
+         "hidden groups are filtered from programmatic selection");
+  viewport.showAllGroups();
+
+  // 中空方框组：组包围盒覆盖中心空洞，但三角形不在空洞内。
+  // 框选应做精确屏幕空间相交，避免仅按 AABB 误选空洞内的面。
+  ViewportContent frame;
+  frame.points = {{-2, -2, 0}, {2, -2, 0}, {2, 2, 0}, {-2, 2, 0},
+                  {-1, -1, 0}, {1, -1, 0}, {1, 1, 0}, {-1, 1, 0}};
+  frame.groups = {"ring"};
+  auto add_triangle = [&](int a, int b, int c) {
+    ViewportContent::Triangle triangle;
+    triangle.nodes[0] = a;
+    triangle.nodes[1] = b;
+    triangle.nodes[2] = c;
+    triangle.group = 0;
+    triangle.entity = 0;
+    frame.triangles.push_back(triangle);
+  };
+  add_triangle(0, 1, 5); add_triangle(0, 5, 4);  // 下边条带
+  add_triangle(1, 2, 6); add_triangle(1, 6, 5);  // 右边条带
+  add_triangle(2, 3, 7); add_triangle(2, 7, 6);  // 上边条带
+  add_triangle(3, 0, 4); add_triangle(3, 4, 7);  // 左边条带
+  Viewport frame_view;
+  frame_view.resize(800, 600);
+  frame_view.setContent(frame);
+  frame_view.setViewPreset(Viewport::ViewPreset::Top);
+  frame_view.fitView();
+  expect(frame_view.groupsInRect(QRect(395, 295, 10, 10)).empty(),
+         "box selection over a hollow center does not select the surrounding ring");
+  expect(frame_view.groupsInRect(QRect(0, 0, 800, 600)) == std::vector<int>({0}),
+         "full-viewport box selects the visible ring");
+  int hole_group = -1;
+  int hole_entity = -1;
+  expect(!frame_view.pickAtPoint(QPoint(400, 300), &hole_group, &hole_entity),
+         "center ray misses the hollow frame");
 
   if (failures != 0) {
     std::cerr << failures << " GUI pick check(s) failed\n";
