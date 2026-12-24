@@ -801,7 +801,16 @@ void Viewport::paintGL() {
         polygon << QPointF(width() * .5 * (1+clip.x()/clip.w()),
                            height() * .5 * (1-clip.y()/clip.w()));
       }
-      if (polygon.size()<3) continue;
+      if (polygon.size()<2) continue;
+      if (polygon.size()==2) {
+        // 两点的开放折线用于高亮表面诊断问题边（自由边/多重边）。
+        marks.setBrush(Qt::NoBrush);
+        marks.setPen(QPen(QColor(255,255,255,210),4));
+        marks.drawLine(polygon[0], polygon[1]);
+        marks.setPen(QPen(QColor("#dd3014"),2));
+        marks.drawLine(polygon[0], polygon[1]);
+        continue;
+      }
       marks.setBrush(Qt::NoBrush);
       marks.setPen(QPen(QColor(255,255,255,210),4));
       marks.drawPolygon(polygon);

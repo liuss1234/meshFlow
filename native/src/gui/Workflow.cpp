@@ -2,6 +2,7 @@
 #include "GeometryHints.hpp"
 #include <QSettings>
 #include "Workflow.hpp"
+#include "meshflow/surface_check.hpp"
 #include "meshflow/providers.hpp"
 #include "Icons.hpp"
 #include "meshflow/meshing.hpp"
@@ -790,14 +791,14 @@ void Workflow::imported(const meshflow::GeometryModel& model,const QString& sour
 
 void Workflow::surfaced(const meshflow::TessellatedGeometry& surface) {
   layer_surface_=surface;
-  std::map<std::pair<int,int>, int> edges;
-  for (const auto& tri : surface.triangles) {
-    for (int i=0; i<3; ++i) ++edges[std::minmax(tri.nodes[i], tri.nodes[(i+1)%3])];
-  }
-  const auto bad = std::count_if(edges.begin(),edges.end(),[](const auto& e){ return e.second != 2; });
-  closed_ = !edges.empty() && !bad;
-  description_->setText(QString("%1 个实体  ·  %2 个三角形\n开放或非流形边：%3")
-                           .arg(solids_).arg(surface.triangles.size()).arg(bad));
+  // 使用统一表面诊断统计自由边/多重边/退化与重复三角形，替代只数“坏边”的旧逻辑。
+  const meshflow::SurfaceDiagnostics diagnostics = meshflow::diagnose_surface(surface);
+  closed_ = diagnostics.watertight;
+  description_->setText(
+      QString("%1 个实体  ·  %2 个三角形\n自由边 %3 · 多重边 %4 · 退化 %5 · 重复 %6")
+          .arg(solids_).arg(surface.triangles.size()).arg(diagnostics.free_edges)
+          .arg(diagnostics.multi_edges).arg(diagnostics.degenerate_triangles)
+          .arg(diagnostics.duplicate_triangles));
   const bool stored=!closed_ || solids_!=1 || storeSizing();
   advance(Describe);
   if(!stored)fail("面网格已生成，但本机未能保存尺寸偏好。");

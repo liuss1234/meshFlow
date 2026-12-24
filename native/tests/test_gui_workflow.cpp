@@ -135,6 +135,16 @@ int main(int argc, char** argv) {
     require(growth->isEnabled() && growth->value()==1.10,"growth control not active");
     grade->setChecked(false);
     step(Workflow::Describe);
+    {
+      auto* diagnose = window.findChild<QAction*>("surfaceDiagnose");
+      require(diagnose != nullptr && diagnose->isEnabled(),
+              "surface diagnose action missing or disabled");
+      diagnose->trigger();
+      require(window.findChild<QPlainTextEdit*>("runLog")->toPlainText().contains("表面诊断："),
+              "surface diagnostics not logged");
+      require(window.findChild<QPlainTextEdit*>("runLog")->toPlainText().contains("水密"),
+              "watertight surface not reported as watertight");
+    }
     step(Workflow::Boundaries);
     require(bounds->item(1,0)->text().startsWith("Inlet"), "renameFace did not update boundary table");
     view->entityPicked(1,2);

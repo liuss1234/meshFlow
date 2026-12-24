@@ -14,6 +14,7 @@
 #include "meshflow/geometry.hpp"
 #include "meshflow/polymesh.hpp"
 #include "meshflow/runner.hpp"
+#include "meshflow/surface_check.hpp"
 
 class QTreeWidget;
 class QTreeWidgetItem;
@@ -75,6 +76,7 @@ class MainWindow : public QMainWindow {
   void refreshMeshView(bool fit);
   void setPlaneRange();
   void locateQuality(QTreeWidgetItem* item);
+  void diagnoseSurface();
   void generateSurface(const QString& recipe);
   void generateVolume(const QString& recipe, const QString& parent);
   void exportMesh(bool vtk);
@@ -124,6 +126,7 @@ class MainWindow : public QMainWindow {
   QPlainTextEdit* log_ = nullptr;
   QAction* run_action_ = nullptr;
   QAction* quality_action_ = nullptr;
+  QAction* diagnose_action_ = nullptr;
   QAction* export_action_ = nullptr;
   QProgressBar* progress_ = nullptr;
 
@@ -133,6 +136,7 @@ class MainWindow : public QMainWindow {
   std::optional<meshflow::GeometryModel> current_geometry_;
   std::string last_quality_json_;
   meshflow::TessellatedGeometry cad_, surface_;
+  std::optional<meshflow::SurfaceDiagnostics> surface_diagnostics_;
   bool running_ = false;
   std::jthread worker_;
 };

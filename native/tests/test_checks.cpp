@@ -8,6 +8,7 @@
 #include "meshflow/checks.hpp"
 #include "meshflow/polyhedral.hpp"
 #include "meshflow/polymesh.hpp"
+#include "meshflow/surface_check.hpp"
 
 namespace {
 
@@ -123,6 +124,9 @@ void test_clean_hex() {
   expect(report.topology.internal_faces == 0, "clean hex: no internal faces");
   expect(report.topology.cell_types.at("hex") == 1, "clean hex: type hex");
   expect(report.metrics.max_non_orthogonality < 1e-9, "clean hex: orthogonal");
+  expect(std::abs(report.metrics.min_orthogonal_quality - 1.0) < 1e-12 &&
+         std::abs(report.metrics.avg_orthogonal_quality - 1.0) < 1e-12,
+         "clean hex: orthogonal quality is one");
   expect(report.metrics.max_skewness < 1e-9, "clean hex: zero skewness");
   expect(std::abs(report.metrics.min_cell_volume - 1.0) < 1e-12, "clean hex: unit volume");
   expect(std::abs(report.metrics.min_scaled_jacobian - 1.0) < 1e-12, "clean hex: jacobian 1");
@@ -130,6 +134,8 @@ void test_clean_hex() {
   expect(report.violations.empty(), "clean hex: no violations");
   const std::string json = report.to_json();
   expect(json.find("\"status\": \"ok\"") != std::string::npos, "clean hex: json status");
+  expect(json.find("\"min_orthogonal_quality\"") != std::string::npos,
+         "clean hex: orthogonal quality serialized");
 }
 
 void test_inverted_cell_fails() {
@@ -137,6 +143,8 @@ void test_inverted_cell_fails() {
   expect(!report.pass, "inverted: fails");
   expect(report.status == "failed", "inverted: status failed");
   expect(report.metrics.negative_volumes == 1, "inverted: negative volume counted");
+  expect(report.metrics.min_orthogonal_quality < 0.0,
+         "inverted: negative orthogonal quality");
   bool found = false;
   for (const meshflow::Violation& violation : report.violations) {
     if (violation.check == "non_positive_volume") {
@@ -169,6 +177,10 @@ void test_angle_limit() {
   const auto q = check_mesh(m);
   expect(q.pass && q.metrics.max_non_orthogonality > 78. && q.metrics.max_non_orthogonality < 79. &&
          !q.metrics.non_orthogonality_faces_over_limit, "78.69 degrees: advisory only");
+  expect(q.metrics.min_orthogonal_quality > 0.0 &&
+         q.metrics.min_orthogonal_quality <=
+             std::cos(q.metrics.max_non_orthogonality * 3.14159265358979323846 / 180.0) + 1e-12,
+         "orthogonal quality is bounded by the worst non-orthogonality");
   Criteria strict;
   strict.non_orthogonal_fail = 70.;
   expect(!check_mesh(m, strict).pass, "custom angle limit remains effective");
@@ -223,6 +235,44 @@ void test_quality_aware_agglomeration() {
   expect(check_mesh(mesh).pass, "agglomerated mesh remains valid");
 }
 
+void test_surface_diagnostics() {
+  using namespace meshflow;
+  auto triangle = [](int a, int b, int c) {
+    TessellatedGeometry::Triangle result;
+    result.nodes[0] = a;
+    result.nodes[1] = b;
+    result.nodes[2] = c;
+    return result;
+  };
+  TessellatedGeometry closed;
+  closed.vertices = {{0, 0, 0}, {1, 0, 0}, {0, 1, 0}, {0, 0, 1}};
+  closed.triangles = {triangle(0, 2, 1), triangle(0, 1, 3), triangle(1, 2, 3),
+                      triangle(0, 3, 2)};
+  const auto watertight = diagnose_surface(closed);
+  expect(watertight.watertight && watertight.free_edges == 0 && watertight.multi_edges == 0 &&
+         watertight.degenerate_triangles == 0 && watertight.duplicate_triangles == 0,
+         "surface diagnostics: closed tetrahedron is watertight");
+
+  auto open = closed;
+  open.triangles.pop_back();
+  const auto open_diag = diagnose_surface(open);
+  expect(!open_diag.watertight && open_diag.free_edges == 3 && open_diag.multi_edges == 0,
+         "surface diagnostics: missing face yields three free edges");
+
+  auto duplicated = closed;
+  duplicated.triangles.push_back(duplicated.triangles.front());
+  const auto duplicate_diag = diagnose_surface(duplicated);
+  expect(!duplicate_diag.watertight && duplicate_diag.duplicate_triangles == 1 &&
+         duplicate_diag.multi_edges == 3,
+         "surface diagnostics: duplicate triangle detected and turns its edges into multi-edges");
+
+  auto degenerate = closed;
+  degenerate.triangles.push_back(triangle(0, 0, 1));
+  const auto degenerate_diag = diagnose_surface(degenerate);
+  expect(degenerate_diag.degenerate_triangles == 1 && !degenerate_diag.watertight,
+         "surface diagnostics: repeated-vertex triangle is degenerate");
+}
+
 void test_duplicate_points() {
   using namespace meshflow;
   Criteria criteria;
@@ -273,6 +323,7 @@ int main() {
   test_inverted_cell_fails();
   test_angle_limit();
   test_quality_aware_agglomeration();
+  test_surface_diagnostics();
   test_duplicate_points();
   test_criteria_json();
   if (failures != 0) {

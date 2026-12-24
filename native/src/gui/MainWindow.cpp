@@ -383,6 +383,9 @@ void MainWindow::buildUi() {
   multi_action_->setObjectName("multiRegionImportAction");
   multi_action_->setToolTip("导入含多个封闭实体的 STEP/BREP，自动配对贴合面并生成多区域网格");
   quality_action_ = new QAction(toolIcon(Tool::Check), "质量检查", this);
+  diagnose_action_ = new QAction(toolIcon(Tool::Check), "表面诊断", this);
+  diagnose_action_->setObjectName("surfaceDiagnose");
+  diagnose_action_->setToolTip("检查面网格的自由边、多重边、退化与重复三角形，并在视口高亮问题位置");
   export_action_ = new QAction(toolIcon(Tool::Save), "导出 CGNS", this);
   vtk_action_ = new QAction(toolIcon(Tool::Vtk), "导出 VTK", this);
   auto* fit_action = new QAction(toolIcon(Tool::Fit), "适应视图", this);
@@ -464,7 +467,7 @@ void MainWindow::buildUi() {
   group(home,"工作区",{flow,outline});
   group(home,"示例",{demo_action_,prism_demo_});
   group(home,"网格任务",{surface,bounds,layers,volume});
-  group(home,"检查与输出",{quality_action_,export_action_,vtk_action_});
+  group(home,"检查与输出",{quality_action_,diagnose_action_,export_action_,vtk_action_});
   home->addStretch();
   auto* view = strip("视图");
   group(view,"标准视角",{iso_action,front_action,right_action,top_action});
@@ -678,6 +681,7 @@ void MainWindow::buildUi() {
     importMultiRegion(path, output);
   });
   connect(quality_action_, &QAction::triggered, this, &MainWindow::onCheckQuality);
+  connect(diagnose_action_, &QAction::triggered, this, &MainWindow::diagnoseSurface);
   connect(export_action_, &QAction::triggered, this, &MainWindow::onExportCgns);
   connect(vtk_action_, &QAction::triggered, this, [this]{ exportMesh(true); });
   connect(edges, &QAction::toggled, viewport_, &Viewport::setShowEdges);
@@ -808,6 +812,9 @@ void MainWindow::setBusy(bool busy, const QString& status) {
   for (auto* action : {run_action_, geometry_action_, mesh_action_, multi_action_, demo_action_, prism_demo_}) action->setEnabled(!busy);
   for (auto* action : {export_action_, vtk_action_, quality_action_})
     action->setEnabled(!busy && current_mesh_.has_value());
+  if (diagnose_action_) {
+    diagnose_action_->setEnabled(!busy && current_geometry_.has_value());
+  }
   workflow_->setEnabled(!busy);
   mesh_views_->setEnabled(!busy);
   zone_picker_->setEnabled(!busy);
@@ -853,6 +860,50 @@ void MainWindow::background(const QString& label, std::function<Completion()> wo
       workflow_->fail(error);
     }, Qt::QueuedConnection);
   });
+}
+
+void MainWindow::diagnoseSurface() {
+  if (running_) return;
+  if (!current_geometry_ || surface_.triangles.empty()) {
+    statusBar()->showMessage("请先生成面网格后再执行表面诊断", 4000);
+    appendLog("表面诊断：当前没有面网格，请先在“生成面网格”步骤生成面网格。");
+    return;
+  }
+  if (!surface_diagnostics_) surface_diagnostics_ = meshflow::diagnose_surface(surface_);
+  const auto& diagnostics = *surface_diagnostics_;
+  std::vector<std::vector<meshflow::Vec3>> loops;
+  auto add_edge = [&](const std::array<int, 2>& edge) {
+    const std::size_t a = static_cast<std::size_t>(edge[0]);
+    const std::size_t b = static_cast<std::size_t>(edge[1]);
+    if (a >= surface_.vertices.size() || b >= surface_.vertices.size()) return;
+    loops.push_back({surface_.vertices[a], surface_.vertices[b]});
+  };
+  for (const auto& edge : diagnostics.free_edge_nodes) add_edge(edge);
+  for (const auto& edge : diagnostics.multi_edge_nodes) add_edge(edge);
+  auto add_face = [&](int face) {
+    if (face < 0 || face >= static_cast<int>(surface_.triangles.size())) return;
+    const auto& triangle = surface_.triangles[static_cast<std::size_t>(face)];
+    std::vector<meshflow::Vec3> loop;
+    for (int node : triangle.nodes) {
+      if (node >= 0 && node < static_cast<int>(surface_.vertices.size())) {
+        loop.push_back(surface_.vertices[static_cast<std::size_t>(node)]);
+      }
+    }
+    if (loop.size() == 3) loops.push_back(std::move(loop));
+  };
+  for (int face : diagnostics.degenerate_faces) add_face(face);
+  for (int face : diagnostics.duplicate_faces) add_face(face);
+  viewport_->setHighlights(std::move(loops));
+  const QString summary =
+      QString("表面诊断：%1 三角形 · 自由边 %2 · 多重边 %3 · 退化 %4 · 重复 %5 · %6")
+          .arg(diagnostics.triangles)
+          .arg(diagnostics.free_edges)
+          .arg(diagnostics.multi_edges)
+          .arg(diagnostics.degenerate_triangles)
+          .arg(diagnostics.duplicate_triangles)
+          .arg(diagnostics.watertight ? "水密" : "存在需修复项");
+  appendLog(summary);
+  statusBar()->showMessage(summary + "（问题边/面已在视口高亮，清除选择可取消）", 10000);
 }
 
 void MainWindow::locateQuality(QTreeWidgetItem* item) {
@@ -969,6 +1020,10 @@ void MainWindow::displayQualityReport(const meshflow::CheckReport& report,
                      .arg(criteria.non_orthogonal_warn)
                      .arg(criteria.non_orthogonal_fail)
                      .arg(format_metric(metrics.avg_non_orthogonality)));
+  add_report_row(metric_section, "最小正交质量 OQ",
+                 format_metric(metrics.min_orthogonal_quality),
+                 QString("均值 %1；Fluent 经验建议 >0.1")
+                     .arg(format_metric(metrics.avg_orthogonal_quality)));
   add_report_row(metric_section, "超限面数",
                  QString::number(metrics.non_orthogonality_faces_over_limit));
   add_report_row(metric_section, "最大偏斜度", format_metric(metrics.max_skewness),
@@ -1527,7 +1582,7 @@ void MainWindow::setZones(Zones zones) {
 }
 
 void MainWindow::displayMesh(meshflow::PolyMesh mesh, const fs::path& path, bool guided) {
-  if (!guided) { current_geometry_.reset(); cad_ = {}; surface_ = {}; }
+  if (!guided) { current_geometry_.reset(); cad_ = {}; surface_ = {}; surface_diagnostics_.reset(); }
   current_mesh_directory_ = path;
   std::string title = meshflow::utf8(path.filename());
   if (title == "polyMesh") {
@@ -1780,6 +1835,7 @@ bool MainWindow::importRegion(const QString& path,int solid,const std::vector<in
       current_geometry_ = std::move(model);
       cad_ = std::move(tessellation);
       surface_ = {};
+      surface_diagnostics_.reset();
       showGeometry(false);
       workflow_->imported(*current_geometry_,sourceHash);
       side_->setCurrentIndex(0);
@@ -1792,10 +1848,20 @@ void MainWindow::generateSurface(const QString& recipe) {
   if (running_ || !current_geometry_) return;
   background("正在生成面网格…", [this, recipe, model = *current_geometry_] {
     auto surface = meshflow::generate_surface_mesh(model, meshflow::parse_recipe(recipe.toStdString()));
-    return [this, surface = std::move(surface)]() mutable {
+    auto diagnostics = meshflow::diagnose_surface(surface);
+    return [this, surface = std::move(surface), diagnostics = std::move(diagnostics)]() mutable {
       surface_ = std::move(surface);
+      surface_diagnostics_ = std::move(diagnostics);
       showGeometry(true);
       workflow_->surfaced(surface_);
+      const auto& d = *surface_diagnostics_;
+      appendLog(QString("表面诊断：%1 三角形 · 自由边 %2 · 多重边 %3 · 退化 %4 · 重复 %5 · %6")
+                    .arg(d.triangles)
+                    .arg(d.free_edges)
+                    .arg(d.multi_edges)
+                    .arg(d.degenerate_triangles)
+                    .arg(d.duplicate_triangles)
+                    .arg(d.watertight ? "水密" : "存在需修复项"));
     };
   });
 }

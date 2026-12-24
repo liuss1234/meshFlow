@@ -112,6 +112,9 @@ struct Metrics {
   double max_non_orthogonality = 0.0;
   double avg_non_orthogonality = 0.0;
   long long non_orthogonality_faces_over_limit = 0;
+  // Fluent 风格正交质量 Orthogonal Quality（0..1 最佳，负值表示凹单元/面不可见）。
+  double min_orthogonal_quality = 1.0;
+  double avg_orthogonal_quality = 1.0;
   // STAR-CCM+ 风格面翘曲角 2 atan(d / sqrt(Area))：所有多边形面的平面度统计。
   double avg_face_warp_deg = 0.0, p95_face_warp_deg = 0.0, max_face_warp_deg = 0.0;
   long long warp_faces_over_20_deg = 0, warp_faces_over_50_deg = 0;

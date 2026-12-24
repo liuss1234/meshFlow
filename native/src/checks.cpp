@@ -556,6 +556,59 @@ CheckReport check_mesh(const PolyMesh& mesh, const Criteria& criteria,int target
     volumes[index] = shell_volume(mesh.points, oriented_faces[index],center);
   }
 
+  // Fluent 风格正交质量 Orthogonal Quality（OQ）：对每个单元取所有面：
+  // 面法向与“单元质心→面质心”单位向量夹角余弦，以及内部面两侧
+  // “面法向 vs 两单元质心连线”余弦的最小值；1 最佳，负值表示面不可见/凹单元。
+  std::vector<double> cell_orthogonal_quality(cell_count, 1.0);
+  for (std::size_t index = 0; index < face_count; ++index) {
+    const Face& face = mesh.faces[index];
+    if (face.owner < 0 || static_cast<std::size_t>(face.owner) >= cell_count ||
+        areas[index] <= 0.0) {
+      continue;
+    }
+    const double normal_length = norm(normals[index]);
+    if (!(normal_length > 0.0)) continue;
+    const Vec3 unit_normal = normals[index] / normal_length;
+    const auto owner = static_cast<std::size_t>(face.owner);
+    const Vec3 owner_to_face = centroids[index] - cell_centroids[owner];
+    const double owner_length = norm(owner_to_face);
+    if (owner_length > 0.0) {
+      cell_orthogonal_quality[owner] =
+          std::min(cell_orthogonal_quality[owner],
+                   std::clamp(dot(unit_normal, owner_to_face) / owner_length, -1.0, 1.0));
+    }
+    if (face.neighbour < 0 || static_cast<std::size_t>(face.neighbour) >= cell_count) {
+      continue;
+    }
+    const auto neighbour = static_cast<std::size_t>(face.neighbour);
+    const Vec3 neighbour_to_face = centroids[index] - cell_centroids[neighbour];
+    const double neighbour_length = norm(neighbour_to_face);
+    if (neighbour_length > 0.0) {
+      // neighbour 外法向与 owner 相反，因此面法向对 neighbour 的余弦取负。
+      const double cosine = std::clamp(dot(unit_normal, neighbour_to_face) / neighbour_length,
+                                       -1.0, 1.0);
+      cell_orthogonal_quality[neighbour] =
+          std::min(cell_orthogonal_quality[neighbour], -cosine);
+    }
+    const Vec3 owner_to_neighbour = cell_centroids[neighbour] - cell_centroids[owner];
+    const double centre_distance = norm(owner_to_neighbour);
+    if (centre_distance > 0.0) {
+      const double cosine = std::clamp(dot(unit_normal, owner_to_neighbour) / centre_distance,
+                                       -1.0, 1.0);
+      cell_orthogonal_quality[owner] = std::min(cell_orthogonal_quality[owner], cosine);
+      cell_orthogonal_quality[neighbour] = std::min(cell_orthogonal_quality[neighbour], cosine);
+    }
+  }
+  double min_orthogonal_quality = 1.0;
+  double avg_orthogonal_quality = 1.0;
+  if (!cell_orthogonal_quality.empty()) {
+    min_orthogonal_quality = *std::min_element(cell_orthogonal_quality.begin(),
+                                               cell_orthogonal_quality.end());
+    avg_orthogonal_quality =
+        std::accumulate(cell_orthogonal_quality.begin(), cell_orthogonal_quality.end(), 0.0) /
+        static_cast<double>(cell_orthogonal_quality.size());
+  }
+
   std::vector<Violation> violations;
   if (!cell_count) violations.push_back(make_violation("empty_mesh","error",1,0,"cells"));
   WorstRecorder worst;
@@ -1116,6 +1169,8 @@ CheckReport check_mesh(const PolyMesh& mesh, const Criteria& criteria,int target
   report.metrics.max_non_orthogonality = non_ortho_max;
   report.metrics.avg_non_orthogonality = non_ortho_avg;
   report.metrics.non_orthogonality_faces_over_limit = non_ortho_violations;
+  report.metrics.min_orthogonal_quality = min_orthogonal_quality;
+  report.metrics.avg_orthogonal_quality = avg_orthogonal_quality;
   report.metrics.max_skewness = skew_max;
   report.metrics.avg_skewness=skew_samples?skew_sum/skew_samples:0;
   report.metrics.min_face_weight = weight_min;
@@ -1233,6 +1288,8 @@ std::string CheckReport::to_json() const {
   metrics_json["avg_non_orthogonality"] = metrics.avg_non_orthogonality;
   metrics_json["non_orthogonality_faces_over_limit"] =
       metrics.non_orthogonality_faces_over_limit;
+  metrics_json["min_orthogonal_quality"] = metrics.min_orthogonal_quality;
+  metrics_json["avg_orthogonal_quality"] = metrics.avg_orthogonal_quality;
   metrics_json["avg_face_warp_deg"] = metrics.avg_face_warp_deg;
   metrics_json["p95_face_warp_deg"] = metrics.p95_face_warp_deg;
   metrics_json["max_face_warp_deg"] = metrics.max_face_warp_deg;
@@ -1355,6 +1412,8 @@ std::string CheckReport::format_text() const {
          << " cells=" << topology.cells << " regions=" << topology.disconnected_regions << '\n';
   stream << "non-orthogonality max=" << metrics.max_non_orthogonality
          << " deg avg=" << metrics.avg_non_orthogonality << " deg\n";
+  stream << "orthogonal-quality min=" << metrics.min_orthogonal_quality
+         << " avg=" << metrics.avg_orthogonal_quality << '\n';
   stream << "skewness max=" << metrics.max_skewness
          << " face-weight min=" << metrics.min_face_weight << '\n';
   stream << "aspect-ratio max=" << metrics.max_aspect_ratio
