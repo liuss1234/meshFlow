@@ -499,6 +499,7 @@ std::map<int, int> prepare_gmsh(const GeometryModel& model, const Recipe& recipe
     // 这类微小特征在常规 CFD 网格尺寸下会被 gmsh 压成折叠三角形；
     // 后续按需执行微小尖端截除 / defeature / 降低微小圆最少采样点数。
     std::vector<int> tiny_surfaces;
+    std::vector<int> trim_candidates;
     {
       gmsh::vectorpair surfaces;
       gmsh::model::getEntities(surfaces, 2);
@@ -509,16 +510,19 @@ std::map<int, int> prepare_gmsh(const GeometryModel& model, const Recipe& recipe
         } catch (const std::exception&) {
           continue;
         }
-        if (mass > 0.0 && std::sqrt(mass) < 5e-4 * diagonal) {
-          tiny_surfaces.push_back(tag);
-        }
+        if (!(mass > 0.0)) continue;
+        const double extent = std::sqrt(mass);
+        if (extent < 5e-4 * diagonal) tiny_surfaces.push_back(tag);
+        // 微小尖端截除同时参考目标网格尺寸：远小于一个单元的鼻锥球冠
+        // （如 hifire_i 的 2.5 mm 球冠 / 137 mm 全局尺寸）也属于不可分辨特征。
+        if (extent < std::max(5e-4 * diagonal, 0.06 * size)) trim_candidates.push_back(tag);
       }
     }
     const bool has_tiny_feature = !tiny_surfaces.empty();
     bool trimmed = false;
-    if (has_tiny_feature) {
+    if (!trim_candidates.empty()) {
       const auto initial_mapping = match_surfaces(model);
-      if (auto trim = trim_micro_cone_tip(model, initial_mapping, tiny_surfaces,
+      if (auto trim = trim_micro_cone_tip(model, initial_mapping, trim_candidates,
                                           diagonal, size)) {
         surface_overrides = std::move(trim->mapping);
         trimmed = true;
@@ -537,19 +541,64 @@ std::map<int, int> prepare_gmsh(const GeometryModel& model, const Recipe& recipe
       try {
         gmsh::vectorpair volumes;
         gmsh::model::getEntities(volumes, 3);
-        std::vector<int> volume_tags;
-        for (const auto& [dim, tag] : volumes) volume_tags.push_back(tag);
-        gmsh::vectorpair defeated;
-        gmsh::model::occ::defeature(volume_tags, tiny_surfaces, defeated, true);
-        gmsh::model::occ::synchronize();
-        // gmsh 的 defeature 对某些周期/退化小面可能是无操作，只有实体
-        // 数量真实减少时才记录为已去特征，避免误报“已修复”。
-        const auto defeature_edges = count_entities(1);
-        const auto defeature_faces = count_entities(2);
-        if (defeature_edges < before_edges || defeature_faces < before_faces) {
-          result.warnings.push_back("预处理：已自动去特征 " +
-                                    std::to_string(tiny_surfaces.size()) + " 个极小曲面");
-          backend::record(result, {{"surface_defeature_count", std::to_string(tiny_surfaces.size())}});
+        // 多实体/多区模型不做 OCC defeature：它会跨共享面重建拓扑，
+        // 导致部分 gmsh 曲面无法再映射回原 CAD 面（如 CCF2）。
+        if (volumes.size() == 1) {
+          std::vector<int> volume_tags;
+          for (const auto& [dim, tag] : volumes) volume_tags.push_back(tag);
+          gmsh::vectorpair defeated;
+          gmsh::model::occ::defeature(volume_tags, tiny_surfaces, defeated, true);
+          gmsh::model::occ::synchronize();
+          // gmsh 的 defeature 对某些周期/退化小面可能是无操作，只有实体
+          // 数量真实减少时才记录为已去特征，避免误报“已修复”。
+          const auto defeature_edges = count_entities(1);
+          const auto defeature_faces = count_entities(2);
+          if (defeature_edges < before_edges || defeature_faces < before_faces) {
+            result.warnings.push_back("预处理：已自动去特征 " +
+                                      std::to_string(tiny_surfaces.size()) + " 个极小曲面");
+            backend::record(result, {{"surface_defeature_count", std::to_string(tiny_surfaces.size())}});
+          }
+        } else {
+          // 多实体/多区模型：只对极小曲面做局部愈合，避免全局 defeature 破坏共享面。
+          std::size_t healed_tiny = 0;
+          double used_tolerance = 0.0;
+          for (int tag : tiny_surfaces) {
+            double mass = 0.0;
+            try {
+              gmsh::model::occ::getMass(2, tag, mass);
+            } catch (const std::exception&) {
+              continue;
+            }
+            if (!(mass > 0.0)) continue;
+            const double radius = std::sqrt(mass / std::numbers::pi);
+            const double tolerance = std::max(5e-5 * diagonal, 2.5 * radius);
+            const auto faces_before = count_entities(2);
+            try {
+              gmsh::vectorpair healed;
+              gmsh::model::occ::healShapes(healed, {{2, tag}}, tolerance,
+                                           true, true, true, true, true, true);
+              gmsh::model::occ::synchronize();
+            } catch (const std::exception& error) {
+              backend::record(result, {{"surface_heal_face_error", error.what()}});
+              continue;
+            }
+            if (count_entities(2) < faces_before) {
+              ++healed_tiny;
+              used_tolerance = tolerance;
+            }
+          }
+          if (healed_tiny > 0) {
+            result.warnings.push_back(
+                "预处理：已自动愈合 " + std::to_string(healed_tiny) +
+                " 个极小曲面（局部tol=" + std::to_string(used_tolerance) + "）");
+            backend::record(result, {{"surface_heal_local_count", std::to_string(healed_tiny)},
+                                     {"surface_heal_local_tol", std::to_string(used_tolerance)},
+                                     {"surface_defeature_skipped_volumes",
+                                      std::to_string(volumes.size())}});
+          } else {
+            backend::record(result, {{"surface_defeature_skipped_volumes",
+                                      std::to_string(volumes.size())}});
+          }
         }
       } catch (const std::exception& error) {
         backend::record(result, {{"surface_defeature_error", error.what()}});

@@ -22,6 +22,7 @@
 
 #include <nlohmann/json.hpp>
 
+#include "backend.hpp"
 #include "meshflow/export.hpp"
 #include "meshflow/geometry.hpp"
 #include "meshflow/meshing.hpp"
@@ -230,6 +231,56 @@ CheckReport check_result_quality(const PolyMesh& mesh, const MeshResult& result,
     return check_mesh(mesh, {}, layers, result.prisms->walls);
   }
   return check_mesh(mesh);
+}
+
+double measured_diagonal(const GeometryModel& model) {
+  const auto box = model.bbox();
+  const double dx = box[3] - box[0];
+  const double dy = box[4] - box[1];
+  const double dz = box[5] - box[2];
+  return std::max(std::sqrt(dx * dx + dy * dy + dz * dz), 1e-12);
+}
+
+// 自动容错仅针对均匀尺寸的原生多面体单区流程：不改变带边界层/尺寸渐变/
+// 局部尺寸的专用配方，避免干扰这些路径的尺寸契约。
+bool auto_refine_eligible(const Recipe& recipe) {
+  const bool native_polyhedral =
+      recipe.algorithm == "polyhedral"
+          ? recipe.polyhedral.strategy != "agglomerate"
+          : (recipe.polyhedral.enabled && recipe.polyhedral.strategy == "native");
+  return native_polyhedral && !recipe.boundary_layer && !recipe.sizing.growth &&
+         recipe.sizing.local.empty() && recipe.sizing.disks.empty();
+}
+
+// 质量错误中只有可由尺寸加密改善的几何度量类错误才触发重试；
+// 退化面、拓扑破洞、负体积等结构性问题重试无意义。
+bool retryable_quality_failure(const CheckReport& report) {
+  bool metric_error = false;
+  for (const auto& violation : report.violations) {
+    if (violation.severity != "error") continue;
+    if (violation.check == "face_weight" || violation.check == "skewness" ||
+        violation.check == "non_orthogonality" || violation.check == "volume_ratio" ||
+        violation.check == "face_twist" || violation.check == "min_twist")
+      metric_error = true;
+    else
+      return false;
+  }
+  return metric_error;
+}
+
+bool retryable_mesh_exception(const std::string& message) {
+  return message.find("无法对非流形边界边构造对偶网格") != std::string::npos;
+}
+
+Recipe scaled_recipe(const Recipe& recipe, const GeometryModel& model, double factor) {
+  Recipe scaled = recipe;
+  const double diagonal = measured_diagonal(model);
+  const double global =
+      recipe.sizing.global_size.value_or(std::max(diagonal / 20.0, 1e-9));
+  const double minimum = recipe.sizing.min_size.value_or(std::max(global / 10.0, 1e-12));
+  scaled.sizing.global_size = global * factor;
+  scaled.sizing.min_size = std::min(minimum * factor, *scaled.sizing.global_size);
+  return scaled;
 }
 
 void write_text(const std::filesystem::path& path, const std::string& text) {
@@ -461,9 +512,10 @@ RunResult run_recipe(const std::filesystem::path& recipe_path,
   const GeometryModel model = load_geometry(geometry_path, recipe.units,recipe.geometry->solid_id,recipe.geometry->bounded_faces);
   const std::map<std::string, std::vector<int>> resolved = resolve_selections(model, recipe);
   MeshResult result;
+  CheckReport checked;
+  bool have_checked = false;
   const auto start=std::chrono::steady_clock::now();
-  try {result=generate_mesh(model,recipe,resolved);}
-  catch(const std::exception& e){
+  auto write_failure=[&](const std::exception& e){
     auto log=output_directory/"backend_failure.json";
     if(!std::filesystem::exists(log)){
       std::filesystem::create_directories(output_directory);
@@ -472,9 +524,53 @@ RunResult run_recipe(const std::filesystem::path& recipe_path,
            {"seconds",std::chrono::duration<double>(std::chrono::steady_clock::now()-start).count()}};
       write_text(log,failure.dump(2,' ',false,json::error_handler_t::replace));
     }
-    throw;
+  };
+  auto generate_checked=[&](const Recipe& candidate,MeshResult& candidate_result,
+                            CheckReport& candidate_quality){
+    candidate_result=generate_mesh(model,candidate,resolved);
+    order_internal_faces(candidate_result.mesh);
+    candidate_quality=check_result_quality(candidate_result.mesh,candidate_result,candidate);
+  };
+  const bool allow_refine=auto_refine_eligible(recipe);
+  bool used_refinement=false;
+  std::string retry_reason;
+  try {
+    generate_checked(recipe,result,checked);
+    have_checked=true;
+  } catch(const std::exception& e){
+    if(!(allow_refine && retryable_mesh_exception(e.what()))){
+      write_failure(e);
+      throw;
+    }
+    used_refinement=true;
+    retry_reason=e.what();
   }
-  order_internal_faces(result.mesh);
+  if(!used_refinement && allow_refine && have_checked && !checked.pass &&
+     retryable_quality_failure(checked)){
+    used_refinement=true;
+    retry_reason="质量检查未通过（面权重/偏斜度/非正交等可由加密改善的指标超限）";
+  }
+  if(used_refinement){
+    constexpr double kFactor=0.6;
+    const Recipe refined=scaled_recipe(recipe,model,kFactor);
+    const bool had_initial=have_checked;
+    try {
+      MeshResult retried;
+      CheckReport retried_quality;
+      generate_checked(refined,retried,retried_quality);
+      result=std::move(retried);
+      checked=std::move(retried_quality);
+      have_checked=true;
+      result.warnings.push_back(
+          "自动容错：初始网格问题（"+retry_reason+"），已按 0.6 倍全局/最小尺寸重试");
+      backend::record(result,{{"auto_refine_factor","0.6"},{"auto_refine_reason",retry_reason}});
+      if(!checked.pass)
+        result.warnings.push_back("自动容错：0.6 倍尺寸重试后质量检查仍未通过");
+    } catch(const std::exception& e){
+      if(!had_initial){ write_failure(e); throw; }
+      result.warnings.push_back("自动容错：0.6 倍尺寸重试失败，保留初次网格结果");
+    }
+  }
 
   RunResult run;
   run.job_id = make_job_id();
@@ -512,7 +608,7 @@ RunResult run_recipe(const std::filesystem::path& recipe_path,
         std::to_string(p.actual_growth)+"，单侧总厚 "+std::to_string(p.thickness_m*1000)+
         " mm，剩余间隙 "+std::to_string(p.remaining_gap_m*1000)+" mm");
   }
-  run.quality = check_result_quality(result.mesh, result, recipe);
+  run.quality = checked;
   write_text(output_directory / "quality_checks.json", run.quality.to_json());
   write_text(output_directory / "quality.json", mesh_quality_json(run.quality).dump(2));
 
