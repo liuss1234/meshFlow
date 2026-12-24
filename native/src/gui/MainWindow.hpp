@@ -1,6 +1,7 @@
 #pragma once
 
 #include <QMainWindow>
+#include <QPoint>
 #include <QString>
 
 #include <filesystem>
@@ -58,6 +59,8 @@ class MainWindow : public QMainWindow {
   void onTreeSelectionChanged();
   void onEntityPicked(int group, int entity);
   void onNothingPicked();
+  void onViewportSelectionChanged(const std::vector<int>& groups);
+  void onViewportContextMenu(const QPoint& global_pos, int group);
 
  private:
   bool importRegion(const QString& path, int solid, const std::vector<int>& bounded,
@@ -82,9 +85,12 @@ class MainWindow : public QMainWindow {
   void displayQualityReport(const meshflow::CheckReport& report, const QString& source);
   void appendLog(const QString& text);
   void selectTreeGroup(int group);
+  void selectTreeGroups(const std::vector<int>& groups);
   std::vector<int> selectedTreeGroups() const;
   void isolateTreeSelection();
   void showAllGroups();
+  void hideSelectedGroups();
+  void renameSelectedFaces();
 
   Workflow* workflow_ = nullptr;
   QTabWidget* side_ = nullptr;

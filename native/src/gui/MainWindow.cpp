@@ -24,6 +24,7 @@
 #include <QGroupBox>
 #include <QHBoxLayout>
 #include <QHeaderView>
+#include <QInputDialog>
 #include <QMainWindow>
 #include <QMenu>
 #include <QMessageBox>
@@ -754,10 +755,18 @@ void MainWindow::buildUi() {
   tree_->setContextMenuPolicy(Qt::CustomContextMenu);
   connect(tree_, &QTreeWidget::customContextMenuRequested, this,
           [this, isolate_action, show_all_action](const QPoint& position) {
+            const auto selected = selectedTreeGroups();
             QMenu menu(tree_);
             menu.addAction(isolate_action);
             menu.addAction(show_all_action);
-            menu.exec(tree_->viewport()->mapToGlobal(position));
+            menu.addSeparator();
+            QAction* hide = menu.addAction(QString("隐藏所选 (%1)").arg(selected.size()));
+            hide->setEnabled(!selected.empty());
+            QAction* rename = menu.addAction(QString("重命名所选… (%1)").arg(selected.size()));
+            rename->setEnabled(!selected.empty() && !current_mesh_ && current_geometry_);
+            QAction* chosen = menu.exec(tree_->viewport()->mapToGlobal(position));
+            if (chosen == hide) hideSelectedGroups();
+            else if (chosen == rename) renameSelectedFaces();
           });
   connect(tree_, &QTreeWidget::itemDoubleClicked, this,
           [this](QTreeWidgetItem* item, int) {
@@ -771,6 +780,8 @@ void MainWindow::buildUi() {
           &MainWindow::onTreeSelectionChanged);
   connect(viewport_, &Viewport::entityPicked, this, &MainWindow::onEntityPicked);
   connect(viewport_, &Viewport::nothingPicked, this, &MainWindow::onNothingPicked);
+  connect(viewport_, &Viewport::selectionChanged, this, &MainWindow::onViewportSelectionChanged);
+  connect(viewport_, &Viewport::contextMenuRequested, this, &MainWindow::onViewportContextMenu);
 
   progress_ = new QProgressBar;
   progress_->setRange(0, 0);
@@ -778,7 +789,8 @@ void MainWindow::buildUi() {
   progress_->setTextVisible(false);
   progress_->setVisible(false);
   statusBar()->addPermanentWidget(progress_);
-  statusBar()->addPermanentWidget(new QLabel("  左键旋转 / 单击选面     中键平移     滚轮缩放   "));
+  statusBar()->addPermanentWidget(new QLabel(
+      "  左键旋转 / 单击选面 / Ctrl 框选 / Shift 追加     右键隐藏·重命名     中键或右键拖动平移     滚轮缩放   "));
   setBusy(false, "就绪");
   appendLog("水密几何工作流程已就绪。导入 CAD 开始划分，或打开已有网格。 ");
 }
@@ -1450,6 +1462,8 @@ void MainWindow::showGeometry(bool surface) {
   group_items_.assign(content.groups.size(), nullptr);
   viewport_->setContent(std::move(content));
 
+  // 数万面的树节点一次性填充后再统一刷新，避免逐项重绘造成导入末尾卡顿。
+  tree_->setUpdatesEnabled(false);
   tree_->clear();
   auto* root = new QTreeWidgetItem(
       tree_, QStringList{QFileInfo(q(model.source)).fileName(),
@@ -1475,6 +1489,7 @@ void MainWindow::showGeometry(bool surface) {
     }
   }
   root->setIcon(0,toolIcon(Tool::Cube));
+  tree_->setUpdatesEnabled(true);
   appendLog(QString(surface ? "面网格已生成：%1 个面，%2 个三角片" : "几何已载入：%1 个面，%2 个三角片")
                 .arg(model.faces.size())
                 .arg(tessellation.triangles.size()));
@@ -1647,7 +1662,15 @@ bool MainWindow::importRegion(const QString& path,int solid,const std::vector<in
     const QString sourceHash=cad_hint::fingerprint(file);
     if (!expectedHash.isEmpty() && expectedHash!=sourceHash)
       throw std::runtime_error("选择实体期间文件发生变化，请重新导入。");
+    auto notify = [this](const QString& message) {
+      QMetaObject::invokeMethod(this, [this, message] {
+        statusBar()->showMessage(message);
+        appendLog(message);
+      }, Qt::QueuedConnection);
+    };
+    notify("正在读取几何（大型模型启用快速导入，可能需要稍候）…");
     auto model = meshflow::load_geometry(nativePath(file),units,solid,bounded);
+    notify(QString("几何读取完成：%1 个面，正在生成交互预览三角片…").arg(model.faces.size()));
     const QFileInfo after(file);
     if (stamp!=after.lastModified() || bytes!=after.size())
       throw std::runtime_error("导入期间文件发生变化，请重新导入。");
@@ -1655,6 +1678,9 @@ bool MainWindow::importRegion(const QString& path,int solid,const std::vector<in
       throw std::runtime_error("该实体的面序或周期面与已验证配置不符。请重新导入，关闭周期面配置并手动核对。");
     auto tessellation = meshflow::tessellate_geometry(model);
     if (tessellation.triangles.empty()) throw std::runtime_error("几何中没有可显示的面");
+    if (model.faces.size() > 4000)
+      notify(QString("大型模型：已启用快速导入与自适应预览（%1 面 / %2 三角片）")
+                 .arg(model.faces.size()).arg(tessellation.triangles.size()));
     const auto hints=model.promoted_shells>1 && !solid ? cad_hint::read(model,sourceHash) : cad_hint::Regions{};
     return [this, sourceHash, hints, model = std::move(model), tessellation = std::move(tessellation)]() mutable {
       if (model.solids.size()>1 && !model.selected_solid) {
@@ -2011,16 +2037,132 @@ void MainWindow::showAllGroups() {
 }
 
 void MainWindow::selectTreeGroup(int group) {
-  if (group < 0 || group >= static_cast<int>(group_items_.size())) {
-    return;
+  selectTreeGroups(group >= 0 ? std::vector<int>{group} : std::vector<int>{});
+}
+
+void MainWindow::selectTreeGroups(const std::vector<int>& groups) {
+  if (tree_ == nullptr) return;
+  const QSignalBlocker guard(tree_);
+  // 框选可能一次选中上万个面，批量更新树选择时关闭重绘避免卡顿。
+  const bool bulk = groups.size() > 32;
+  if (bulk) tree_->setUpdatesEnabled(false);
+  tree_->clearSelection();
+  QTreeWidgetItem* first = nullptr;
+  for (int group : groups) {
+    if (group < 0 || group >= static_cast<int>(group_items_.size())) continue;
+    QTreeWidgetItem* item = group_items_[static_cast<std::size_t>(group)];
+    if (item == nullptr) continue;
+    item->setSelected(true);
+    if (first == nullptr) first = item;
   }
-  QTreeWidgetItem* item = group_items_[static_cast<std::size_t>(group)];
-  if (item != nullptr) {
-    tree_->blockSignals(true);
-    tree_->setCurrentItem(item, 0, QItemSelectionModel::ClearAndSelect);
-    tree_->scrollToItem(item);
-    tree_->blockSignals(false);
+  if (bulk) tree_->setUpdatesEnabled(true);
+  if (first != nullptr) tree_->scrollToItem(first);
+}
+
+void MainWindow::onViewportSelectionChanged(const std::vector<int>& groups) {
+  selectTreeGroups(groups);
+  updateProperties();
+  if (!current_mesh_ && groups.size() == 1) workflow_->picked(groups.front());
+  if (groups.empty()) {
+    statusBar()->showMessage("已取消选择", 2000);
+  } else {
+    statusBar()->showMessage(QString("已选择 %1 个面").arg(groups.size()), 3000);
   }
+}
+
+void MainWindow::onViewportContextMenu(const QPoint& global_pos, int group) {
+  std::vector<int> groups = viewport_->selectedGroups();
+  if (groups.empty() && group >= 0) groups.push_back(group);
+  QMenu menu(this);
+  QAction* hide = nullptr;
+  QAction* rename = nullptr;
+  if (!groups.empty()) {
+    hide = menu.addAction(QString("隐藏所选面 (%1)").arg(groups.size()));
+    if (current_geometry_ && !current_mesh_) {
+      rename = menu.addAction(QString("重命名所选面… (%1)").arg(groups.size()));
+    }
+    menu.addSeparator();
+  }
+  QAction* show_all = menu.addAction("显示全部");
+  QAction* fit = menu.addAction("适配窗口");
+  QAction* chosen = menu.exec(global_pos);
+  if (chosen == hide) hideSelectedGroups();
+  else if (chosen == rename) renameSelectedFaces();
+  else if (chosen == show_all) showAllGroups();
+  else if (chosen == fit) { viewport_->fitView(); viewport_->update(); }
+}
+
+void MainWindow::hideSelectedGroups() {
+  std::vector<int> groups = viewport_->selectedGroups();
+  if (groups.empty()) groups = selectedTreeGroups();
+  if (groups.empty()) return;
+  std::vector<int> hidden = viewport_->hiddenGroups();
+  for (int group : groups) {
+    if (group >= 0 && std::find(hidden.begin(), hidden.end(), group) == hidden.end()) {
+      hidden.push_back(group);
+    }
+  }
+  viewport_->setHiddenGroups(hidden);
+  syncVisibility();
+  selectTreeGroups(viewport_->selectedGroups());
+  updateProperties();
+  appendLog(QString("已隐藏 %1 个所选面；可右键“显示全部”恢复").arg(groups.size()));
+  statusBar()->showMessage(QString("已隐藏 %1 个所选面").arg(groups.size()), 4000);
+}
+
+void MainWindow::renameSelectedFaces() {
+  if (!current_geometry_ || current_mesh_) return;
+  std::vector<int> groups = viewport_->selectedGroups();
+  if (groups.empty()) groups = selectedTreeGroups();
+  if (groups.empty()) return;
+  std::sort(groups.begin(), groups.end());
+  groups.erase(std::unique(groups.begin(), groups.end()), groups.end());
+  groups.erase(std::remove_if(groups.begin(), groups.end(), [this](int group) {
+    return group < 0 || group >= static_cast<int>(current_geometry_->faces.size());
+  }), groups.end());
+  if (groups.empty()) return;
+
+  bool ok = false;
+  QString input;
+  if (groups.size() == 1) {
+    const auto& face = current_geometry_->faces[static_cast<std::size_t>(groups.front())];
+    input = QInputDialog::getText(this, "重命名 CAD 面", "面名称：", QLineEdit::Normal,
+                                  q(face.name), &ok);
+  } else {
+    input = QInputDialog::getText(
+        this, "批量重命名 CAD 面",
+        QString("已选 %1 个面\n请输入名称前缀（将命名为 前缀_1、前缀_2…）：").arg(groups.size()),
+        QLineEdit::Normal, "面", &ok);
+  }
+  if (!ok) return;
+  input = input.trimmed();
+  if (input.isEmpty()) return;
+
+  QString summary;
+  {
+    const QSignalBlocker guard(tree_);
+    const bool bulk = groups.size() > 32;
+    if (bulk) tree_->setUpdatesEnabled(false);
+    int ordinal = 0;
+    for (int group : groups) {
+      auto& face = current_geometry_->faces[static_cast<std::size_t>(group)];
+      const QString name = groups.size() == 1 ? input
+                                              : QString("%1_%2").arg(input).arg(++ordinal);
+      face.name = name.toStdString();
+      if (group < static_cast<int>(group_items_.size()) && group_items_[static_cast<std::size_t>(group)] != nullptr) {
+        group_items_[static_cast<std::size_t>(group)]->setText(0, name);
+      }
+      workflow_->renameFace(face.id, name);
+      if (summary.isEmpty()) summary = name;
+    }
+    if (bulk) tree_->setUpdatesEnabled(true);
+  }
+  updateProperties();
+  viewport_->update();
+  appendLog(groups.size() == 1
+                ? QString("已重命名面：%1").arg(summary)
+                : QString("已批量重命名 %1 个面：%2_1 … %2_%1").arg(groups.size()).arg(input));
+  statusBar()->showMessage(QString("已重命名 %1 个面").arg(groups.size()), 4000);
 }
 
 void MainWindow::onEntityPicked(int group, int entity) {

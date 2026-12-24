@@ -1,6 +1,12 @@
 cmake_minimum_required(VERSION 3.24)
 project(meshflow_native LANGUAGES CXX)
 
+# 未显式指定构建类型时默认使用 Release：几何导入、预览三角化与视口拾取
+# 涉及百万级三角片循环，Debug/未优化构建会明显拖慢交互。
+if(NOT CMAKE_BUILD_TYPE AND NOT CMAKE_CONFIGURATION_TYPES)
+  set(CMAKE_BUILD_TYPE Release CACHE STRING "Build type" FORCE)
+endif()
+
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)

@@ -30,6 +30,7 @@ class Workflow : public QWidget {
   void checked(bool pass, double non_ortho, double skew, long long negative, bool warning);
   void exported(const QString& path);
   void picked(int group);
+  void renameFace(int face_id, const QString& name);
   void fail(const QString& error);
   void goTo(int step);
   QString units() const;

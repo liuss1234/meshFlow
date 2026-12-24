@@ -1116,6 +1116,41 @@ void Workflow::execute() {
   }
 }
 
+void Workflow::renameFace(int face_id, const QString& name) {
+  bool found = false;
+  for (auto& face : layer_model_.faces) {
+    if (face.id == face_id) {
+      face.name = name.toStdString();
+      found = true;
+      break;
+    }
+  }
+  if (!found) return;
+  const auto* face = layer_model_.face_by_id(face_id);
+  QString text = name;
+  if (face != nullptr && face->radius > 0)
+    text += QString("  ·  R%1").arg(face->radius, 0, 'g', 6);
+  for (auto* table : {sizing_, boundaries_}) {
+    for (int row = 0; row < table->rowCount(); ++row) {
+      auto* item = table->item(row, 0);
+      if (item != nullptr && item->data(Qt::UserRole).toInt() == face_id) {
+        item->setText(text);
+        break;
+      }
+    }
+  }
+  for (int index = 0; index < walls_->count(); ++index) {
+    auto* item = walls_->item(index);
+    const int row = item->data(Qt::UserRole).toInt();
+    if (row >= 0 && row < boundaries_->rowCount() &&
+        boundaries_->item(row, 0) != nullptr &&
+        boundaries_->item(row, 0)->data(Qt::UserRole).toInt() == face_id) {
+      item->setText(boundaries_->item(row, 0)->text());
+      item->setData(Qt::UserRole + 1, name);
+    }
+  }
+}
+
 void Workflow::refreshWalls() {
   const QSignalBlocker guard(walls_);
   std::map<int,Qt::CheckState> checked;

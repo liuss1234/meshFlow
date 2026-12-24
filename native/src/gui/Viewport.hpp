@@ -2,6 +2,8 @@
 
 #include <QOpenGLFunctions>
 #include <QOpenGLWidget>
+#include <QPoint>
+#include <QRect>
 #include <QString>
 #include <QVector3D>
 
@@ -14,6 +16,7 @@
 class QOpenGLShaderProgram;
 class QOpenGLBuffer;
 class QOpenGLVertexArrayObject;
+class QRubberBand;
 
 // 视口内容：三角形 soup + 可选边界环线。group 用于 patch/CAD 面高亮，
 // entity 保存 polyMesh 全局面索引或 CAD face id。
@@ -53,11 +56,15 @@ class Viewport : public QOpenGLWidget, protected QOpenGLFunctions {
   void clearContent();
   void setSelectedGroup(int group);
   void setSelectedGroups(const std::vector<int>& groups);
+  const std::vector<int>& selectedGroups() const { return selected_groups_; }
+  const std::vector<int>& hiddenGroups() const { return hidden_groups_; }
   void setHiddenGroups(const std::vector<int>& groups);
   void showAllGroups();
   bool isGroupHidden(int group) const;
   void setShowEdges(bool visible);
   void fitView(bool align_patch = false);
+  // 按屏幕矩形框选可见分组（CAD 面/Patch），用于框选与批量命名。
+  std::vector<int> groupsInRect(const QRect& rect) const;
 
   enum class ViewPreset { Isometric, Front, Right, Top };
   void setViewPreset(ViewPreset preset);
@@ -71,6 +78,10 @@ class Viewport : public QOpenGLWidget, protected QOpenGLFunctions {
   // group 为分组下标（patch/CAD 面序号），entity 为面索引/CAD face id。
   void entityPicked(int group, int entity);
   void nothingPicked();
+  // 多选/框选/取消选择后的完整分组列表。
+  void selectionChanged(const std::vector<int>& groups);
+  // 右键单击面或空白处触发的上下文菜单请求（global_pos 为屏幕坐标）。
+  void contextMenuRequested(const QPoint& global_pos, int group);
 
  protected:
   void initializeGL() override;
@@ -87,8 +98,29 @@ class Viewport : public QOpenGLWidget, protected QOpenGLFunctions {
     std::array<float, 3> normal{};
     std::array<float, 3> color{};
   };
+  struct BvhNode {
+    float min[3]{};
+    float max[3]{};
+    int left = -1;
+    int right = -1;
+    int start = 0;
+    int count = 0;
+  };
+  struct TriBounds {
+    float min[3]{};
+    float max[3]{};
+    float center[3]{};
+  };
+  struct GroupBounds {
+    bool valid = false;
+    float min[3]{};
+    float max[3]{};
+  };
 
-  void rebuildBuffers();
+  void rebuildSurfaceBuffers();
+  void rebuildSelectionBuffers();
+  void updateGroupBounds();
+  void ensureBvh() const;
   void updateSceneBounds();
   void uploadBuffers();
   QMatrix4x4 viewMatrix() const;
@@ -108,16 +140,32 @@ class Viewport : public QOpenGLWidget, protected QOpenGLFunctions {
   bool show_edges_ = true;
 
   std::vector<MeshVertex> surface_vertices_;
+  std::vector<MeshVertex> selection_vertices_;
   std::vector<MeshVertex> edge_vertices_;
+  std::vector<GroupBounds> group_bounds_;
+  // 每个分组包含的三角形下标，选面/多选时只重建相关分组的叠加缓冲。
+  std::vector<std::vector<int>> group_triangles_;
+
+  mutable std::vector<BvhNode> bvh_nodes_;
+  mutable std::vector<TriBounds> bvh_triangles_;
+  mutable std::vector<int> bvh_order_;
+  mutable bool bvh_dirty_ = true;
 
   QOpenGLShaderProgram* program_ = nullptr;
   QOpenGLVertexArrayObject* surface_vao_ = nullptr;
   QOpenGLBuffer* surface_buffer_ = nullptr;
   int surface_vertex_count_ = 0;
+  QOpenGLVertexArrayObject* selection_vao_ = nullptr;
+  QOpenGLBuffer* selection_buffer_ = nullptr;
+  int selection_vertex_count_ = 0;
   QOpenGLVertexArrayObject* edge_vao_ = nullptr;
   QOpenGLBuffer* edge_buffer_ = nullptr;
   int edge_vertex_count_ = 0;
   bool dirty_ = true;
+  bool selection_dirty_ = false;
+  QRubberBand* rubber_band_ = nullptr;
+  bool box_selecting_ = false;
+  bool box_additive_ = false;
 
   QVector3D target_{0, 0, 0};
   QVector3D up_{0, 0, 1};

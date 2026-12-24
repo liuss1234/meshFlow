@@ -7,6 +7,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <fstream>
+#include <limits>
 #include <map>
 #include <sstream>
 #include <stdexcept>
@@ -34,13 +35,16 @@
 #include <IFSelect_ReturnStatus.hxx>
 #include <Poly_Triangulation.hxx>
 #include <STEPCAFControl_Reader.hxx>
+#include <STEPControl_Reader.hxx>
 #include <TCollection_AsciiString.hxx>
 #include <TDataStd_Name.hxx>
 #include <TDF_LabelSequence.hxx>
 #include <TDocStd_Document.hxx>
 #include <TopAbs_ShapeEnum.hxx>
+#include <TopExp.hxx>
 #include <TopExp_Explorer.hxx>
 #include <TopLoc_Location.hxx>
+#include <TopTools_IndexedMapOfShape.hxx>
 #include <TopoDS.hxx>
 #include <TopoDS_Compound.hxx>
 #include <TopoDS_Face.hxx>
@@ -267,13 +271,29 @@ void collect_face_labels(const Handle(XCAFDoc_ShapeTool)& tool, const TDF_Label&
 }
 
 TopoDS_Shape read_step(const std::filesystem::path& path, std::map<int, std::string>& labels) {
+  std::error_code size_error;
+  const auto bytes = std::filesystem::file_size(path, size_error);
+  // 大型 STEP（如 4 万行外壳 / 2 万余面）启用快速导入：跳过 XCAF 名称/颜色
+  // 标签树，面名称退回 face_N，避免导入阶段数分钟卡顿。
+  constexpr std::uintmax_t kFastStepBytes = 8ULL * 1024 * 1024;
+  if (!size_error && bytes > kFastStepBytes) {
+    STEPControl_Reader reader;
+    std::ifstream input(path, std::ios::binary);
+    if (!input || reader.ReadStream(utf8(path).c_str(), input) != IFSelect_RetDone) {
+      throw std::runtime_error("cannot read STEP geometry: " + utf8(path));
+    }
+    reader.TransferRoots();
+    labels.clear();
+    return reader.OneShape();
+  }
+
   Handle(TDocStd_Document) document = new TDocStd_Document("meshflow");
   STEPCAFControl_Reader reader;
   reader.SetNameMode(true);
   reader.SetColorMode(false);
   reader.SetLayerMode(false);
-  std::ifstream input(path,std::ios::binary);
-  if (!input || reader.ReadStream(utf8(path).c_str(),input) != IFSelect_RetDone) {
+  std::ifstream input(path, std::ios::binary);
+  if (!input || reader.ReadStream(utf8(path).c_str(), input) != IFSelect_RetDone) {
     throw std::runtime_error("cannot read STEP geometry: " + utf8(path));
   }
   if (!reader.Transfer(document)) {
@@ -282,28 +302,21 @@ TopoDS_Shape read_step(const std::filesystem::path& path, std::map<int, std::str
   Handle(XCAFDoc_ShapeTool) tool = XCAFDoc_DocumentTool::ShapeTool(document->Main());
   TDF_LabelSequence roots;
   tool->GetFreeShapes(roots);
-
   BRep_Builder builder;
   TopoDS_Compound compound;
   builder.MakeCompound(compound);
   std::vector<NamedFace> named;
   for (Standard_Integer index = 1; index <= roots.Length(); ++index) {
     const TopoDS_Shape root = tool->GetShape(roots.Value(index));
-    if (!root.IsNull()) {
-      builder.Add(compound, root);
-    }
+    if (!root.IsNull()) builder.Add(compound, root);
     collect_face_labels(tool, roots.Value(index), named);
   }
-
-  int face_id = 1;
-  for (TopExp_Explorer explorer(compound, TopAbs_FACE); explorer.More(); explorer.Next(), ++face_id) {
-    const TopoDS_Face face = TopoDS::Face(explorer.Current());
-    for (const NamedFace& item : named) {
-      if (item.face.IsSame(face)) {
-        labels[face_id] = item.name;
-        break;
-      }
-    }
+  // 面标签匹配使用索引映射，避免面对数量大时 O(N²) 的 IsSame 比较。
+  TopTools_IndexedMapOfShape face_map;
+  TopExp::MapShapes(compound, TopAbs_FACE, face_map);
+  for (const NamedFace& item : named) {
+    const int face_id = face_map.FindIndex(item.face);
+    if (face_id > 0) labels[face_id] = item.name;
   }
   return compound;
 }
@@ -319,10 +332,16 @@ TopoDS_Shape read_brep(const std::filesystem::path& path) {
   return shape;
 }
 
-std::array<double, 6> shape_bbox(const TopoDS_Shape& shape) {
+std::array<double, 6> shape_bbox(const TopoDS_Shape& shape, bool precise = true) {
   Bnd_Box box;
-  // AddOptimal 不放大包围盒，避免形状公差把边界坐标推成 -1e-7。
-  BRepBndLib::AddOptimal(shape, box, false, false);
+  if (precise) {
+    // AddOptimal 不放大包围盒，避免形状公差把边界坐标推成 -1e-7。
+    BRepBndLib::AddOptimal(shape, box, false, false);
+  } else {
+    // 大型面数模型预览/指纹只需要快速包络，避免 AddOptimal 在复杂裁剪面上
+    // 逐面做数值优化导致导入阶段长时间卡住。
+    BRepBndLib::Add(shape, box, false);
+  }
   std::array<double, 6> bounds{};
   if (box.IsVoid()) {
     return bounds;
@@ -331,26 +350,55 @@ std::array<double, 6> shape_bbox(const TopoDS_Shape& shape) {
   return bounds;
 }
 
+// 对包含数万面的巨大实体，逐面合并快速包络，避免对整个实体调用
+// BRepBndLib 在未三角化时出现分钟级耗时。
+std::array<double, 6> shape_bbox_from_faces(const TopoDS_Shape& shape, bool precise) {
+  std::array<double, 6> bounds{std::numeric_limits<double>::max(),
+                               std::numeric_limits<double>::max(),
+                               std::numeric_limits<double>::max(),
+                               -std::numeric_limits<double>::max(),
+                               -std::numeric_limits<double>::max(),
+                               -std::numeric_limits<double>::max()};
+  bool any = false;
+  for (TopExp_Explorer face(shape, TopAbs_FACE); face.More(); face.Next()) {
+    const auto box = shape_bbox(face.Current(), precise);
+    for (int axis = 0; axis < 3; ++axis) {
+      bounds[axis] = std::min(bounds[axis], box[axis]);
+      bounds[axis + 3] = std::max(bounds[axis + 3], box[axis + 3]);
+    }
+    any = true;
+  }
+  if (!any) return shape_bbox(shape, precise);
+  return bounds;
+}
+
 // Promote only a complete collection of verified, closed surface shells. Do not
 // guess cavity semantics or discard stray faces in a mixed STEP assembly.
-int promote_closed_shells(TopoDS_Shape& shape) {
+int promote_closed_shells(TopoDS_Shape& shape, bool large_model = false) {
   if (TopExp_Explorer(shape,TopAbs_SOLID).More() ||
       TopExp_Explorer(shape,TopAbs_FACE,TopAbs_SHELL).More()) return 0;
   BRep_Builder builder;
   TopoDS_Compound compound;
   builder.MakeCompound(compound);
   std::vector<std::array<double,6>> boxes;
+  auto valid = [&](const TopoDS_Shape& candidate) {
+    // 数万面大型壳的 BRepCheck_Analyzer（即使仅拓扑检查）也可能耗时数十秒；
+    // 大型模型依赖 IsClosed + 定向/体积/包络检查完成提升，小型模型保持完整校验。
+    if (large_model) return true;
+    return BRepCheck_Analyzer(candidate).IsValid();
+  };
   for (TopExp_Explorer it(shape,TopAbs_SHELL);it.More();it.Next()) {
     const auto sh=TopoDS::Shell(it.Current());
-    if (!BRep_Tool::IsClosed(sh) || !BRepCheck_Analyzer(sh).IsValid()) return 0;
+    if (!BRep_Tool::IsClosed(sh)) return 0;
+    if (!valid(sh)) return 0;
     BRepBuilderAPI_MakeSolid make(sh);
     if (!make.IsDone()) return 0;
     auto solid=make.Solid();
-    if (!BRepLib::OrientClosedSolid(solid) || !BRepCheck_Analyzer(solid).IsValid()) return 0;
+    if (!BRepLib::OrientClosedSolid(solid) || !valid(solid)) return 0;
     GProp_GProps props;
     BRepGProp::VolumeProperties(solid,props);
     if (!(props.Mass()>0) || !std::isfinite(props.Mass())) return 0;
-    const auto box=shape_bbox(solid);
+    const auto box = large_model ? shape_bbox_from_faces(solid, false) : shape_bbox(solid);
     auto contains=[](const auto& a,const auto& b) {
       for (int k=0;k<3;++k) if (a[k]>b[k]+1e-7 || a[k+3]<b[k+3]-1e-7) return false;
       return true;
@@ -418,7 +466,8 @@ double bound_periodic_supports(TopoDS_Shape& shape,const std::vector<int>& ids) 
 }
 
 void populate_geometry_records(GeometryModel& model, const TopoDS_Shape& shape,
-                               const std::map<int, std::string>& labels) {
+                               const std::map<int, std::string>& labels,
+                               bool fast_metadata = false) {
   int face_id = 1;
   for (TopExp_Explorer explorer(shape, TopAbs_FACE); explorer.More();
        explorer.Next(), ++face_id) {
@@ -446,7 +495,7 @@ void populate_geometry_records(GeometryModel& model, const TopoDS_Shape& shape,
     }
     record.area = std::abs(properties.Mass());
     record.centroid = {center.X(), center.Y(), center.Z()};
-    record.bbox = shape_bbox(face);
+    record.bbox = shape_bbox(face, !fast_metadata);
     const auto label = labels.find(face_id);
     record.name = label == labels.end() ? "face_" + std::to_string(face_id) : label->second;
     record.digest = face_digest(record.surface_type, record.area, record.centroid, record.bbox);
@@ -462,7 +511,7 @@ void populate_geometry_records(GeometryModel& model, const TopoDS_Shape& shape,
     SolidRecord record;
     record.id = local_solid_id;
     record.volume = std::abs(properties.Mass());
-    record.bbox = shape_bbox(solid);
+    record.bbox = fast_metadata ? shape_bbox_from_faces(solid, false) : shape_bbox(solid);
     model.solids.push_back(record);
   }
 }
@@ -532,7 +581,9 @@ GeometryModel load_geometry(const std::filesystem::path& path, const std::string
 
   GeometryModel model;
   model.source = utf8(path);
-  model.promoted_shells=promote_closed_shells(shape);
+  int face_count = 0;
+  for (TopExp_Explorer counter(shape, TopAbs_FACE); counter.More(); counter.Next()) ++face_count;
+  model.promoted_shells=promote_closed_shells(shape, face_count > 4000);
   if (solid_id) {
     TopExp_Explorer it(shape,TopAbs_SOLID);
     for (int i=1;i<solid_id && it.More();++i) it.Next();
@@ -557,7 +608,7 @@ GeometryModel load_geometry(const std::filesystem::path& path, const std::string
   model.unit_name = unit_name;
   model.length_unit = length_unit;
 
-  populate_geometry_records(model, shape, labels);
+  populate_geometry_records(model, shape, labels, face_count > 4000);
   return model;
 }
 
@@ -592,7 +643,13 @@ TessellatedGeometry tessellate_geometry(const GeometryModel& model, double linea
     const double dx = box[3] - box[0];
     const double dy = box[4] - box[1];
     const double dz = box[5] - box[2];
-    linear_deflection = std::max(std::sqrt(dx * dx + dy * dy + dz * dz) * 0.002, 1e-7);
+    double deflection = std::sqrt(dx * dx + dy * dy + dz * dz) * 0.002;
+    // 超大面数模型使用自适应预览精度：面数越多按超线性放宽弦高公差，
+    // 把数万面模型的预览三角片控制在约 50 万级别，保证导入与选面流畅。
+    if (model.faces.size() > 5000) {
+      deflection *= std::min(10.0, std::pow(static_cast<double>(model.faces.size()) / 5000.0, 1.33));
+    }
+    linear_deflection = std::max(deflection, 1e-7);
   }
 
   BRepMesh_IncrementalMesh mesher(shape, linear_deflection, Standard_False, 0.5, Standard_True);

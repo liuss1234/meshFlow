@@ -83,6 +83,8 @@ int main(int argc, char** argv) {
     window.findChild<QLineEdit*>("geometryPath")->setText(input);
     step(Workflow::Local);
     require(local->rowCount()==6, "CAD faces are missing");
+    workflow->renameFace(2, "Inlet");
+    require(local->item(1,0)->text().startsWith("Inlet"), "renameFace did not update sizing table");
     view->entityPicked(2,3);
     require(local->currentRow()==2, "pick did not select sizing row");
     local->item(2,1)->setText("-1");
@@ -120,6 +122,7 @@ int main(int argc, char** argv) {
     grade->setChecked(false);
     step(Workflow::Describe);
     step(Workflow::Boundaries);
+    require(bounds->item(1,0)->text().startsWith("Inlet"), "renameFace did not update boundary table");
     view->entityPicked(1,2);
     require(bounds->currentRow()==1, "pick did not select boundary row");
     static_cast<QComboBox*>(bounds->cellWidget(0,1))->setCurrentIndex(1);

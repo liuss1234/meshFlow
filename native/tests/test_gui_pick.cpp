@@ -172,6 +172,61 @@ int main(int argc, char** argv) {
   expect(viewport.pickAtPoint(QPoint(left + 3, 300), &group, &entity) && entity == 2,
          "mouse-centered zoom expands geometry around cursor");
 
+  // 框选（Ctrl+左键拖动）应选中矩形内所有可见分组；Ctrl+单击在已有选择上切换。
+  viewport.showAllGroups();
+  viewport.setViewPreset(Viewport::ViewPreset::Right);
+  viewport.fitView();
+  {
+    std::vector<int> boxed = viewport.groupsInRect(QRect(100, 100, 600, 400));
+    expect(boxed == std::vector<int>({0, 1}), "box rectangle covers both cube groups");
+  }
+  const QPointF box_press(100, 100);
+  const QPointF box_move(700, 500);
+  QMouseEvent box_press_event(QEvent::MouseButtonPress, box_press, box_press,
+                              Qt::LeftButton, Qt::LeftButton, Qt::ControlModifier);
+  QApplication::sendEvent(&viewport, &box_press_event);
+  QMouseEvent box_move_event(QEvent::MouseMove, box_move, box_move,
+                             Qt::NoButton, Qt::LeftButton, Qt::ControlModifier);
+  QApplication::sendEvent(&viewport, &box_move_event);
+  QMouseEvent box_release_event(QEvent::MouseButtonRelease, box_move, box_move,
+                                Qt::LeftButton, Qt::NoButton, Qt::ControlModifier);
+  QApplication::sendEvent(&viewport, &box_release_event);
+  expect(viewport.selectedGroups() == std::vector<int>({0, 1}),
+         "ctrl+drag box selection selects all visible groups");
+
+  // 右视图中心命中的是 group 1；Ctrl+单击将其从多选中移除。
+  const QPointF toggle_pos(400, 300);
+  QMouseEvent toggle_press(QEvent::MouseButtonPress, toggle_pos, toggle_pos,
+                           Qt::LeftButton, Qt::LeftButton, Qt::ControlModifier);
+  QApplication::sendEvent(&viewport, &toggle_press);
+  QMouseEvent toggle_release(QEvent::MouseButtonRelease, toggle_pos, toggle_pos,
+                             Qt::LeftButton, Qt::NoButton, Qt::ControlModifier);
+  QApplication::sendEvent(&viewport, &toggle_release);
+  expect(viewport.selectedGroups() == std::vector<int>({0}),
+         "ctrl+click toggles multi-selection");
+
+  // 右键单击未选中面：先选中该面并发出上下文菜单请求；隐藏后框选不再包含它。
+  int menu_group = -99;
+  QPoint menu_pos;
+  QObject::connect(&viewport, &Viewport::contextMenuRequested,
+                   [&](const QPoint& pos, int group) { menu_pos = pos; menu_group = group; });
+  viewport.setViewPreset(Viewport::ViewPreset::Right);
+  viewport.fitView();
+  viewport.setSelectedGroup(-1);
+  QMouseEvent menu_press(QEvent::MouseButtonPress, toggle_pos, toggle_pos,
+                         Qt::RightButton, Qt::RightButton, Qt::NoModifier);
+  QApplication::sendEvent(&viewport, &menu_press);
+  QMouseEvent menu_release(QEvent::MouseButtonRelease, toggle_pos, toggle_pos,
+                           Qt::RightButton, Qt::NoButton, Qt::NoModifier);
+  QApplication::sendEvent(&viewport, &menu_release);
+  expect(menu_group == 1, "right click reports the hit group");
+  expect(viewport.selectedGroups() == std::vector<int>({1}),
+         "right click selects an unselected face before the context menu");
+  viewport.setHiddenGroups({1});
+  expect(viewport.selectedGroups().empty(), "hiding a selected group drops it from selection");
+  const std::vector<int> after_hide = viewport.groupsInRect(QRect(100, 100, 600, 400));
+  expect(after_hide == std::vector<int>({0}), "box selection skips hidden groups");
+
   if (failures != 0) {
     std::cerr << failures << " GUI pick check(s) failed\n";
     return EXIT_FAILURE;

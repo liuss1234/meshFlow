@@ -8,7 +8,9 @@
 #include <QOpenGLBuffer>
 #include <QOpenGLShaderProgram>
 #include <QOpenGLVertexArrayObject>
+#include <QRubberBand>
 #include <QVector3D>
+#include <QVector4D>
 #include <QWheelEvent>
 #include <QtMath>
 #include <QDebug>
@@ -90,6 +92,9 @@ Viewport::Viewport(QWidget* parent) : QOpenGLWidget(parent) {
   setMinimumSize(420, 320);
   setMouseTracking(false);
   setFocusPolicy(Qt::StrongFocus);
+  rubber_band_ = new QRubberBand(QRubberBand::Rectangle, this);
+  rubber_band_->setStyleSheet("QRubberBand { border: 1px dashed #225a86; background: rgba(34,90,134,38); }");
+  rubber_band_->hide();
 }
 
 Viewport::~Viewport() {
@@ -97,6 +102,8 @@ Viewport::~Viewport() {
   delete program_;
   delete surface_vao_;
   delete surface_buffer_;
+  delete selection_vao_;
+  delete selection_buffer_;
   delete edge_vao_;
   delete edge_buffer_;
   doneCurrent();
@@ -116,10 +123,13 @@ void Viewport::setContent(ViewportContent content, bool fit) {
     target_[content.section_axis]=to_vector(content.points.front())[content.section_axis];
   content_ = std::move(content);
   updateSceneBounds();
+  updateGroupBounds();
+  bvh_dirty_ = true;
   selected_groups_.clear();
   hidden_groups_.clear();
   if (fit) fitView();
-  rebuildBuffers();
+  rebuildSurfaceBuffers();
+  rebuildSelectionBuffers();
   update();
 }
 
@@ -127,11 +137,19 @@ void Viewport::clearContent() {
   highlights_.clear();
   content_ = ViewportContent{};
   updateSceneBounds();
+  group_bounds_.clear();
+  group_triangles_.clear();
+  bvh_nodes_.clear();
+  bvh_triangles_.clear();
+  bvh_order_.clear();
+  bvh_dirty_ = true;
   selected_groups_.clear();
   hidden_groups_.clear();
   surface_vertices_.clear();
+  selection_vertices_.clear();
   edge_vertices_.clear();
   dirty_ = true;
+  selection_dirty_ = true;
   update();
 }
 
@@ -153,7 +171,8 @@ void Viewport::setHiddenGroups(const std::vector<int>& groups) {
                        [this](int group) { return isGroupHidden(group); }),
         selected_groups_.end());
   }
-  rebuildBuffers();
+  rebuildSurfaceBuffers();
+  rebuildSelectionBuffers();
   update();
 }
 
@@ -162,7 +181,8 @@ void Viewport::showAllGroups() {
     return;
   }
   hidden_groups_.clear();
-  rebuildBuffers();
+  rebuildSurfaceBuffers();
+  rebuildSelectionBuffers();
   update();
 }
 
@@ -179,7 +199,7 @@ void Viewport::setSelectedGroups(const std::vector<int>& groups) {
   std::sort(selected_groups_.begin(), selected_groups_.end());
   selected_groups_.erase(std::unique(selected_groups_.begin(), selected_groups_.end()),
                          selected_groups_.end());
-  rebuildBuffers();
+  rebuildSelectionBuffers();
   update();
 }
 
@@ -340,7 +360,37 @@ void Viewport::fitView(bool align_patch) {
   }
 }
 
-void Viewport::rebuildBuffers() {
+void Viewport::updateGroupBounds() {
+  group_bounds_.assign(content_.groups.size(), GroupBounds{});
+  group_triangles_.assign(content_.groups.size(), {});
+  for (std::size_t index = 0; index < content_.triangles.size(); ++index) {
+    const auto& triangle = content_.triangles[index];
+    if (triangle.group < 0 || triangle.group >= static_cast<int>(group_bounds_.size())) {
+      continue;
+    }
+    group_triangles_[static_cast<std::size_t>(triangle.group)].push_back(static_cast<int>(index));
+    auto& bounds = group_bounds_[static_cast<std::size_t>(triangle.group)];
+    for (int corner = 0; corner < 3; ++corner) {
+      const auto index = static_cast<std::size_t>(triangle.nodes[corner]);
+      if (index >= content_.points.size()) continue;
+      const float x = static_cast<float>(content_.points[index].x);
+      const float y = static_cast<float>(content_.points[index].y);
+      const float z = static_cast<float>(content_.points[index].z);
+      const float values[3] = {x, y, z};
+      if (!bounds.valid) {
+        bounds.valid = true;
+        for (int k = 0; k < 3; ++k) bounds.min[k] = bounds.max[k] = values[k];
+      } else {
+        for (int k = 0; k < 3; ++k) {
+          bounds.min[k] = std::min(bounds.min[k], values[k]);
+          bounds.max[k] = std::max(bounds.max[k], values[k]);
+        }
+      }
+    }
+  }
+}
+
+void Viewport::rebuildSurfaceBuffers() {
   surface_vertices_.clear();
   edge_vertices_.clear();
 
@@ -362,26 +412,21 @@ void Viewport::rebuildBuffers() {
         normal *= 1.f / std::sqrt(normal.lengthSquared());
       }
     }
-    const bool selected =
-        std::binary_search(selected_groups_.begin(), selected_groups_.end(), triangle.group);
-    QVector3D color = groupColor(triangle.group, selected);
-    if (!selected && triangle.material!=ViewportContent::Patch) {
+    QVector3D color = groupColor(triangle.group, false);
+    if (triangle.material!=ViewportContent::Patch) {
       const float level=static_cast<float>(triangle.entity%5)*.018f;
       color=triangle.material==ViewportContent::Transition ? QVector3D(.73f,.39f,.89f)
             : triangle.material==ViewportContent::Prism ? QVector3D(1.f,.66f+level,.26f)
                                                     : QVector3D(.49f+level,.78f+level,.94f);
     }
     if (content_.section) normal={}; // flat colors for a 2-D section
-    const float boost = selected ? 1.08f : 1.0f;
     MeshVertex vertices[3];
     const QVector3D positions[3] = {a, b, c};
     for (int index = 0; index < 3; ++index) {
       vertices[index].position = {positions[index].x(), positions[index].y(),
                                   positions[index].z()};
       vertices[index].normal = {normal.x(), normal.y(), normal.z()};
-      vertices[index].color = {std::min(color.x() * boost, 1.0f),
-                               std::min(color.y() * boost, 1.0f),
-                               std::min(color.z() * boost, 1.0f)};
+      vertices[index].color = {color.x(), color.y(), color.z()};
       surface_vertices_.push_back(vertices[index]);
     }
   }
@@ -417,6 +462,128 @@ void Viewport::rebuildBuffers() {
   dirty_ = true;
 }
 
+void Viewport::rebuildSelectionBuffers() {
+  selection_vertices_.clear();
+  if (!selected_groups_.empty()) {
+    // 选面高亮只遍历所选分组自己的三角形，不再扫描全模型的百万级三角片。
+    std::size_t triangle_count = 0;
+    for (int group : selected_groups_) {
+      if (group >= 0 && group < static_cast<int>(group_triangles_.size()) &&
+          !isGroupHidden(group)) {
+        triangle_count += group_triangles_[static_cast<std::size_t>(group)].size();
+      }
+    }
+    selection_vertices_.reserve(triangle_count * 3);
+    const QVector3D highlight = groupColor(0, true) * 1.08f;
+    const QVector3D color{std::min(highlight.x(), 1.0f), std::min(highlight.y(), 1.0f),
+                          std::min(highlight.z(), 1.0f)};
+    auto append_group = [&](int group) {
+      for (int index : group_triangles_[static_cast<std::size_t>(group)]) {
+        const ViewportContent::Triangle& triangle =
+            content_.triangles[static_cast<std::size_t>(index)];
+        const QVector3D a = to_vector(content_.points[static_cast<std::size_t>(triangle.nodes[0])]);
+        const QVector3D b = to_vector(content_.points[static_cast<std::size_t>(triangle.nodes[1])]);
+        const QVector3D c = to_vector(content_.points[static_cast<std::size_t>(triangle.nodes[2])]);
+        QVector3D normal;
+        const QVector3D face_normal = to_vector(triangle.normal);
+        if (face_normal.lengthSquared() > 0.0f) {
+          normal = face_normal * (1.f / std::sqrt(face_normal.lengthSquared()));
+        } else {
+          normal = QVector3D::crossProduct(b - a, c - a);
+          if (normal.lengthSquared() > 0.0f) normal *= 1.f / std::sqrt(normal.lengthSquared());
+        }
+        const QVector3D positions[3] = {a, b, c};
+        for (int corner = 0; corner < 3; ++corner) {
+          MeshVertex vertex{};
+          vertex.position = {positions[corner].x(), positions[corner].y(), positions[corner].z()};
+          vertex.normal = {normal.x(), normal.y(), normal.z()};
+          vertex.color = {color.x(), color.y(), color.z()};
+          selection_vertices_.push_back(vertex);
+        }
+      }
+    };
+    for (int group : selected_groups_) {
+      if (group >= 0 && group < static_cast<int>(group_triangles_.size()) &&
+          !isGroupHidden(group)) {
+        append_group(group);
+      }
+    }
+  }
+  selection_dirty_ = true;
+}
+
+void Viewport::ensureBvh() const {
+  if (!bvh_dirty_) return;
+  bvh_dirty_ = false;
+  const int count = static_cast<int>(content_.triangles.size());
+  bvh_nodes_.clear();
+  bvh_triangles_.clear();
+  bvh_order_.clear();
+  if (count == 0) return;
+  bvh_triangles_.resize(static_cast<std::size_t>(count));
+  bvh_order_.resize(static_cast<std::size_t>(count));
+  for (int index = 0; index < count; ++index) {
+    const auto& triangle = content_.triangles[static_cast<std::size_t>(index)];
+    const QVector3D a = to_vector(content_.points[static_cast<std::size_t>(triangle.nodes[0])]);
+    const QVector3D b = to_vector(content_.points[static_cast<std::size_t>(triangle.nodes[1])]);
+    const QVector3D c = to_vector(content_.points[static_cast<std::size_t>(triangle.nodes[2])]);
+    auto& bounds = bvh_triangles_[static_cast<std::size_t>(index)];
+    bounds.min[0] = std::min({a.x(), b.x(), c.x()});
+    bounds.min[1] = std::min({a.y(), b.y(), c.y()});
+    bounds.min[2] = std::min({a.z(), b.z(), c.z()});
+    bounds.max[0] = std::max({a.x(), b.x(), c.x()});
+    bounds.max[1] = std::max({a.y(), b.y(), c.y()});
+    bounds.max[2] = std::max({a.z(), b.z(), c.z()});
+    for (int k = 0; k < 3; ++k) bounds.center[k] = 0.5f * (bounds.min[k] + bounds.max[k]);
+    bvh_order_[static_cast<std::size_t>(index)] = index;
+  }
+  bvh_nodes_.reserve(static_cast<std::size_t>(count) * 2);
+  struct Build {
+    const Viewport* self;
+    int operator()(int start, int count) const {
+      const int node_index = static_cast<int>(self->bvh_nodes_.size());
+      self->bvh_nodes_.push_back(BvhNode{});
+      BvhNode node;
+      for (int k = 0; k < 3; ++k) {
+        node.min[k] = std::numeric_limits<float>::max();
+        node.max[k] = -std::numeric_limits<float>::max();
+      }
+      for (int i = 0; i < count; ++i) {
+        const auto& bounds =
+            self->bvh_triangles_[static_cast<std::size_t>(self->bvh_order_[static_cast<std::size_t>(start + i)])];
+        for (int k = 0; k < 3; ++k) {
+          node.min[k] = std::min(node.min[k], bounds.min[k]);
+          node.max[k] = std::max(node.max[k], bounds.max[k]);
+        }
+      }
+      node.start = start;
+      node.count = count;
+      if (count > 8) {
+        int axis = 0;
+        for (int k = 1; k < 3; ++k) {
+          if (node.max[k] - node.min[k] > node.max[axis] - node.min[axis]) axis = k;
+        }
+        const int middle = start + count / 2;
+        const auto& triangles = self->bvh_triangles_;
+        std::nth_element(self->bvh_order_.begin() + start, self->bvh_order_.begin() + middle,
+                         self->bvh_order_.begin() + start + count,
+                         [&](int lhs, int rhs) {
+                           return triangles[static_cast<std::size_t>(lhs)].center[axis] <
+                                  triangles[static_cast<std::size_t>(rhs)].center[axis];
+                         });
+        const int left = (*this)(start, count / 2);
+        const int right = (*this)(middle, count - count / 2);
+        node.left = left;
+        node.right = right;
+        node.count = 0;
+      }
+      self->bvh_nodes_[static_cast<std::size_t>(node_index)] = node;
+      return node_index;
+    }
+  };
+  Build{this}(0, count);
+}
+
 void Viewport::initializeGL() {
   initializeOpenGLFunctions();
   glClearColor(0.93f, 0.94f, 0.96f, 1.0f);
@@ -440,6 +607,11 @@ void Viewport::initializeGL() {
   surface_buffer_ = new QOpenGLBuffer(QOpenGLBuffer::VertexBuffer);
   surface_buffer_->create();
 
+  selection_vao_ = new QOpenGLVertexArrayObject(this);
+  selection_vao_->create();
+  selection_buffer_ = new QOpenGLBuffer(QOpenGLBuffer::VertexBuffer);
+  selection_buffer_->create();
+
   edge_vao_ = new QOpenGLVertexArrayObject(this);
   edge_vao_->create();
   edge_buffer_ = new QOpenGLBuffer(QOpenGLBuffer::VertexBuffer);
@@ -447,26 +619,45 @@ void Viewport::initializeGL() {
 }
 
 void Viewport::uploadBuffers() {
-  if (!dirty_) {
+  if (!dirty_ && !selection_dirty_) {
     return;
   }
-  dirty_ = false;
-
-  surface_vertex_count_ = static_cast<int>(surface_vertices_.size());
-  surface_vao_->bind();
-  surface_buffer_->bind();
-  surface_buffer_->allocate(surface_vertices_.data(),
-                            static_cast<int>(surface_vertices_.size() * sizeof(MeshVertex)));
-  glEnableVertexAttribArray(0);
-  glVertexAttribPointer(0, 3, GL_FLOAT, GL_FALSE, sizeof(MeshVertex),
-                        reinterpret_cast<void*>(offsetof(MeshVertex, position)));
-  glEnableVertexAttribArray(1);
-  glVertexAttribPointer(1, 3, GL_FLOAT, GL_FALSE, sizeof(MeshVertex),
-                        reinterpret_cast<void*>(offsetof(MeshVertex, normal)));
-  glEnableVertexAttribArray(2);
-  glVertexAttribPointer(2, 3, GL_FLOAT, GL_FALSE, sizeof(MeshVertex),
-                        reinterpret_cast<void*>(offsetof(MeshVertex, color)));
-  surface_vao_->release();
+  if (dirty_) {
+    dirty_ = false;
+    surface_vertex_count_ = static_cast<int>(surface_vertices_.size());
+    surface_vao_->bind();
+    surface_buffer_->bind();
+    surface_buffer_->allocate(surface_vertices_.data(),
+                              static_cast<int>(surface_vertices_.size() * sizeof(MeshVertex)));
+    glEnableVertexAttribArray(0);
+    glVertexAttribPointer(0, 3, GL_FLOAT, GL_FALSE, sizeof(MeshVertex),
+                          reinterpret_cast<void*>(offsetof(MeshVertex, position)));
+    glEnableVertexAttribArray(1);
+    glVertexAttribPointer(1, 3, GL_FLOAT, GL_FALSE, sizeof(MeshVertex),
+                          reinterpret_cast<void*>(offsetof(MeshVertex, normal)));
+    glEnableVertexAttribArray(2);
+    glVertexAttribPointer(2, 3, GL_FLOAT, GL_FALSE, sizeof(MeshVertex),
+                          reinterpret_cast<void*>(offsetof(MeshVertex, color)));
+    surface_vao_->release();
+  }
+  if (selection_dirty_) {
+    selection_dirty_ = false;
+    selection_vertex_count_ = static_cast<int>(selection_vertices_.size());
+    selection_vao_->bind();
+    selection_buffer_->bind();
+    selection_buffer_->allocate(selection_vertices_.data(),
+                                static_cast<int>(selection_vertices_.size() * sizeof(MeshVertex)));
+    glEnableVertexAttribArray(0);
+    glVertexAttribPointer(0, 3, GL_FLOAT, GL_FALSE, sizeof(MeshVertex),
+                          reinterpret_cast<void*>(offsetof(MeshVertex, position)));
+    glEnableVertexAttribArray(1);
+    glVertexAttribPointer(1, 3, GL_FLOAT, GL_FALSE, sizeof(MeshVertex),
+                          reinterpret_cast<void*>(offsetof(MeshVertex, normal)));
+    glEnableVertexAttribArray(2);
+    glVertexAttribPointer(2, 3, GL_FLOAT, GL_FALSE, sizeof(MeshVertex),
+                          reinterpret_cast<void*>(offsetof(MeshVertex, color)));
+    selection_vao_->release();
+  }
 
   edge_vertex_count_ = static_cast<int>(edge_vertices_.size());
   edge_vao_->bind();
@@ -514,6 +705,14 @@ void Viewport::paintGL() {
     surface_vao_->bind();
     glDrawArrays(GL_TRIANGLES, 0, surface_vertex_count_);
     surface_vao_->release();
+    glDisable(GL_POLYGON_OFFSET_FILL);
+  }
+  if (selection_vertex_count_ > 0) {
+    glEnable(GL_POLYGON_OFFSET_FILL);
+    glPolygonOffset(-1.0f, -1.0f);
+    selection_vao_->bind();
+    glDrawArrays(GL_TRIANGLES, 0, selection_vertex_count_);
+    selection_vao_->release();
     glDisable(GL_POLYGON_OFFSET_FILL);
   }
   if (show_edges_ && edge_vertex_count_ > 0) {
@@ -611,26 +810,62 @@ bool Viewport::pickAt(const QPoint& position, int* group, int* entity) const {
   if (content_.triangles.empty()) {
     return false;
   }
+  ensureBvh();
+  if (bvh_nodes_.empty()) return false;
   const QVector3D near_point = unproject(position, 0.0f);
   const QVector3D far_point = unproject(position, 1.0f);
   const QVector3D origin = near_point;
   const QVector3D direction = (far_point - near_point).normalized();
 
+  // BVH 射线遍历：大网格选面不再逐三角形全量检测。
+  const auto ray_box = [&](const BvhNode& node, float limit) {
+    float tmin = 0.0f;
+    float tmax = limit;
+    const float o[3] = {origin.x(), origin.y(), origin.z()};
+    const float d[3] = {direction.x(), direction.y(), direction.z()};
+    for (int axis = 0; axis < 3; ++axis) {
+      if (std::abs(d[axis]) < 1e-12f) {
+        if (o[axis] < node.min[axis] || o[axis] > node.max[axis]) return false;
+        continue;
+      }
+      float t0 = (node.min[axis] - o[axis]) / d[axis];
+      float t1 = (node.max[axis] - o[axis]) / d[axis];
+      if (t0 > t1) std::swap(t0, t1);
+      tmin = std::max(tmin, t0);
+      tmax = std::min(tmax, t1);
+      if (tmin > tmax) return false;
+    }
+    return true;
+  };
+
   float best = std::numeric_limits<float>::max();
   int best_index = -1;
-  for (std::size_t index = 0; index < content_.triangles.size(); ++index) {
-    const auto& triangle = content_.triangles[index];
-    if (isGroupHidden(triangle.group)) {
+  std::vector<int> stack;
+  stack.reserve(64);
+  stack.push_back(0);
+  while (!stack.empty()) {
+    const int node_index = stack.back();
+    stack.pop_back();
+    const BvhNode& node = bvh_nodes_[static_cast<std::size_t>(node_index)];
+    if (!ray_box(node, best)) continue;
+    if (node.left < 0) {
+      for (int offset = 0; offset < node.count; ++offset) {
+        const int index = bvh_order_[static_cast<std::size_t>(node.start + offset)];
+        const auto& triangle = content_.triangles[static_cast<std::size_t>(index)];
+        if (isGroupHidden(triangle.group)) continue;
+        const QVector3D a = to_vector(content_.points[static_cast<std::size_t>(triangle.nodes[0])]);
+        const QVector3D b = to_vector(content_.points[static_cast<std::size_t>(triangle.nodes[1])]);
+        const QVector3D c = to_vector(content_.points[static_cast<std::size_t>(triangle.nodes[2])]);
+        float distance = 0.0f;
+        if (ray_triangle(origin, direction, a, b, c, &distance) && distance < best) {
+          best = distance;
+          best_index = index;
+        }
+      }
       continue;
     }
-    const QVector3D a = to_vector(content_.points[static_cast<std::size_t>(triangle.nodes[0])]);
-    const QVector3D b = to_vector(content_.points[static_cast<std::size_t>(triangle.nodes[1])]);
-    const QVector3D c = to_vector(content_.points[static_cast<std::size_t>(triangle.nodes[2])]);
-    float distance = 0.0f;
-    if (ray_triangle(origin, direction, a, b, c, &distance) && distance < best) {
-      best = distance;
-      best_index = static_cast<int>(index);
-    }
+    stack.push_back(node.left);
+    if (node.right >= 0) stack.push_back(node.right);
   }
   if (best_index < 0) {
     return false;
@@ -641,25 +876,123 @@ bool Viewport::pickAt(const QPoint& position, int* group, int* entity) const {
   return true;
 }
 
+std::vector<int> Viewport::groupsInRect(const QRect& rect) const {
+  std::vector<int> result;
+  if (rect.width() < 2 || rect.height() < 2 || content_.triangles.empty() || width() <= 0 ||
+      height() <= 0) {
+    return result;
+  }
+  const QRectF selection(QRectF(rect).normalized());
+  const QMatrix4x4 mvp = projectionMatrix() * viewMatrix();
+  for (std::size_t group = 0; group < group_bounds_.size(); ++group) {
+    if (isGroupHidden(static_cast<int>(group))) continue;
+    const auto& bounds = group_bounds_[group];
+    if (!bounds.valid) continue;
+    bool visible = true;
+    float min_x = std::numeric_limits<float>::max();
+    float min_y = std::numeric_limits<float>::max();
+    float max_x = -std::numeric_limits<float>::max();
+    float max_y = -std::numeric_limits<float>::max();
+    for (int corner = 0; corner < 8; ++corner) {
+      const QVector4D clip = mvp * QVector4D(corner & 1 ? bounds.max[0] : bounds.min[0],
+                                             corner & 2 ? bounds.max[1] : bounds.min[1],
+                                             corner & 4 ? bounds.max[2] : bounds.min[2], 1.0f);
+      if (clip.w() <= 1e-9f) { visible = false; break; }
+      const float x = (clip.x() / clip.w() * 0.5f + 0.5f) * static_cast<float>(width());
+      const float y = (0.5f - clip.y() / clip.w() * 0.5f) * static_cast<float>(height());
+      min_x = std::min(min_x, x); max_x = std::max(max_x, x);
+      min_y = std::min(min_y, y); max_y = std::max(max_y, y);
+    }
+    if (!visible) continue;
+    const QRectF projected(min_x, min_y, max_x - min_x, max_y - min_y);
+    if (projected.intersects(selection)) result.push_back(static_cast<int>(group));
+  }
+  std::sort(result.begin(), result.end());
+  return result;
+}
+
 void Viewport::mousePressEvent(QMouseEvent* event) {
   press_mouse_ = last_mouse_ = event->pos();
   dragging_ = true;
   moved_ = false;
   drag_button_ = event->button();
+  box_selecting_ = event->button() == Qt::LeftButton &&
+                   (event->modifiers() & Qt::ControlModifier);
+  box_additive_ = box_selecting_ && (event->modifiers() & Qt::ShiftModifier);
+  if (box_selecting_) {
+    rubber_band_->setGeometry(QRect(press_mouse_, QSize()));
+    rubber_band_->show();
+  }
 }
 
 void Viewport::mouseReleaseEvent(QMouseEvent* event) {
+  const QPoint position = event->pos();
+  const bool was_box = box_selecting_;
+  const bool was_moved = moved_;
+  const bool additive = box_additive_;
+  box_selecting_ = false;
+  box_additive_ = false;
   dragging_ = false;
-  if (!moved_ && event->button() == Qt::LeftButton && !(event->modifiers() & Qt::ShiftModifier)) {
+  if (was_box) {
+    rubber_band_->hide();
+    if (!was_moved) {
+      // Ctrl+单击：切换点击面的选中状态，实现多选。
+      int group = -1;
+      int entity = -1;
+      if (pickAt(position, &group, &entity)) {
+        std::vector<int> next = selected_groups_;
+        const auto found = std::find(next.begin(), next.end(), group);
+        if (found == next.end()) next.push_back(group); else next.erase(found);
+        setSelectedGroups(next);
+        emit selectionChanged(selected_groups_);
+      }
+      return;
+    }
+    const QRect rect = QRect(press_mouse_, position).normalized();
+    if (rect.width() >= 2 && rect.height() >= 2) {
+      std::vector<int> next = additive ? selected_groups_ : std::vector<int>{};
+      for (int group : groupsInRect(rect)) {
+        if (std::find(next.begin(), next.end(), group) == next.end()) next.push_back(group);
+      }
+      setSelectedGroups(next);
+      emit selectionChanged(selected_groups_);
+    }
+    return;
+  }
+  if (event->button() == Qt::LeftButton && !was_moved) {
+    if (!(event->modifiers() & Qt::ShiftModifier)) {
+      int group = -1;
+      int entity = -1;
+      if (pickAt(position, &group, &entity)) {
+        setSelectedGroup(group);
+        emit entityPicked(group, entity);
+      } else {
+        setSelectedGroup(-1);
+        emit nothingPicked();
+      }
+    } else {
+      // Shift+单击：把面加入当前多选集。
+      int group = -1;
+      int entity = -1;
+      if (pickAt(position, &group, &entity)) {
+        std::vector<int> next = selected_groups_;
+        if (std::find(next.begin(), next.end(), group) == next.end()) next.push_back(group);
+        setSelectedGroups(next);
+        emit selectionChanged(selected_groups_);
+      }
+    }
+    return;
+  }
+  if (event->button() == Qt::RightButton && !was_moved) {
     int group = -1;
     int entity = -1;
-    if (pickAt(event->pos(), &group, &entity)) {
+    const bool hit = pickAt(position, &group, &entity);
+    if (hit && std::find(selected_groups_.begin(), selected_groups_.end(), group) ==
+                   selected_groups_.end()) {
       setSelectedGroup(group);
-      emit entityPicked(group, entity);
-    } else {
-      setSelectedGroup(-1);
-      emit nothingPicked();
+      emit selectionChanged(selected_groups_);
     }
+    emit contextMenuRequested(event->globalPosition().toPoint(), hit ? group : -1);
   }
 }
 
@@ -669,6 +1002,10 @@ void Viewport::mouseMoveEvent(QMouseEvent* event) {
   }
   if (!moved_ && (event->pos() - press_mouse_).manhattanLength() < QApplication::startDragDistance()) return;
   moved_ = true;
+  if (box_selecting_) {
+    rubber_band_->setGeometry(QRect(press_mouse_, event->pos()).normalized());
+    return;
+  }
   const QPoint delta = event->pos() - last_mouse_;
   last_mouse_ = event->pos();
 
