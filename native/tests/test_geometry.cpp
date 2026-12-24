@@ -13,10 +13,13 @@
 #include <BRepTools.hxx>
 #include <BRep_Builder.hxx>
 #include <TopoDS_Shape.hxx>
+#include <TopoDS_Compound.hxx>
+#include <gp_Pnt.hxx>
 
 #include "meshflow/geometry.hpp"
 #include "meshflow/checks.hpp"
 #include "meshflow/meshing.hpp"
+#include "meshflow/multi_region.hpp"
 #include "meshflow/polymesh.hpp"
 #include "meshflow/recipe.hpp"
 
@@ -566,6 +569,62 @@ void test_gmsh_hex_meshes() {
   std::filesystem::remove_all(directory);
 }
 
+void test_multi_region_plan() {
+  const std::filesystem::path directory =
+      std::filesystem::temp_directory_path() / "meshflow_native_multi_region";
+  std::filesystem::remove_all(directory);
+  std::filesystem::create_directories(directory);
+  const std::filesystem::path path = directory / "two_boxes.brep";
+  BRep_Builder builder;
+  TopoDS_Compound compound;
+  builder.MakeCompound(compound);
+  builder.Add(compound, BRepPrimAPI_MakeBox(gp_Pnt(0, 0, 0), gp_Pnt(10, 10, 10)).Shape());
+  builder.Add(compound, BRepPrimAPI_MakeBox(gp_Pnt(10, 0, 0), gp_Pnt(20, 10, 10)).Shape());
+  expect(BRepTools::Write(compound, path.string().c_str()), "multi-region: write compound");
+  const meshflow::GeometryModel model = meshflow::load_geometry(path, "mm");
+  expect(model.solids.size() == 2, "multi-region: two solids loaded");
+  const auto regions = meshflow::split_solid_models(model);
+  expect(regions.size() == 2 && regions[0].faces.size() == 6 && regions[1].faces.size() == 6,
+         "multi-region: split into two six-face solids");
+  const auto plan =
+      meshflow::plan_multi_region(regions, {"left", "right"}, path.string(), "mm");
+  expect(plan.region_names == std::vector<std::string>({"left", "right"}),
+         "multi-region: names preserved");
+  expect(plan.interfaces.size() == 1, "multi-region: one interface paired");
+  if (plan.interfaces.size() == 1) {
+    const auto& pair = plan.interfaces.front();
+    expect(pair.region_a == "left" && pair.region_b == "right" && pair.name == "interface_1" &&
+           pair.faces_a.size() == 1 && pair.faces_b.size() == 1 &&
+           std::abs(pair.area - 100.0) < 1e-6,
+           "multi-region: shared face pairing and area");
+    const auto* face_a = regions[0].face_by_id(pair.faces_a.front());
+    const auto* face_b = regions[1].face_by_id(pair.faces_b.front());
+    expect(face_a && face_b && std::abs(face_a->centroid.x - 10.0) < 1e-6 &&
+           std::abs(face_b->centroid.x - 10.0) < 1e-6 &&
+           face_a->surface_type == "plane" && face_b->surface_type == "plane",
+           "multi-region: paired faces are the touching planes x=10");
+  }
+  const nlohmann::json recipe = nlohmann::json::parse(plan.recipe_json);
+  expect(recipe["regions"].size() == 2 && recipe["interfaces"].size() == 1 &&
+         recipe["interfaces"][0]["motion"] == "fixed" &&
+         recipe["interfaces"][0]["conformity"] == "auto",
+         "multi-region: recipe contains fixed+auto interface");
+  int walls_count = 0;
+  for (const auto& region : recipe["regions"]) {
+    for (const auto& selection : region["selections"]) {
+      if (selection["name"] == "walls") {
+        walls_count = static_cast<int>(selection["selector"]["face_ids"].size());
+      }
+    }
+  }
+  expect(walls_count == 5, "multi-region: walls selection excludes interface face");
+  // 生成的配方应能被正式 parser 接受（验证接口与选择引用完整）。
+  const auto parsed = meshflow::parse_recipe(plan.recipe_json);
+  expect(parsed.regions.size() == 2 && parsed.interfaces.size() == 1,
+         "multi-region: recipe parses with two regions and one interface");
+  std::filesystem::remove_all(directory);
+}
+
 }  // namespace
 
 int main() {
@@ -575,6 +634,7 @@ int main() {
   test_gmsh_dual_engine();
   test_gmsh_dual_boundary_layer();
   test_gmsh_hex_meshes();
+  test_multi_region_plan();
   if (failures != 0) {
     std::cerr << failures << " check(s) failed\n";
     return EXIT_FAILURE;

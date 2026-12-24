@@ -597,12 +597,16 @@ GeometryModel load_geometry(const std::filesystem::path& path, const std::string
     if (!it.More() || solid_id<1) throw std::invalid_argument("unknown solid_id "+std::to_string(solid_id));
     const auto selected=it.Current();
     std::map<int,std::string> local;
-    int i=0;
-    for (TopExp_Explorer f(selected,TopAbs_FACE);f.More();f.Next()) {
-      ++i; int j=0;
-      if (!labels.empty()) for (TopExp_Explorer g(shape,TopAbs_FACE);g.More();g.Next()) {
-        ++j;
-        if (g.Current().IsSame(f.Current()) && labels.contains(j)) {local[i]=labels.at(j);break;}
+    if (!labels.empty()) {
+      // 命名 STEP 选实体时用索引映射把整形状面号一次性映射到实体局部面号，
+      // 避免旧实现“每个实体面 × 全部形状面”的 O(F²) IsSame 比较。
+      TopTools_IndexedMapOfShape whole_faces;
+      TopExp::MapShapes(shape, TopAbs_FACE, whole_faces);
+      int i = 0;
+      for (TopExp_Explorer f(selected,TopAbs_FACE);f.More();f.Next()) {
+        ++i;
+        const int j = whole_faces.FindIndex(f.Current());
+        if (j > 0 && labels.contains(j)) local[i] = labels.at(j);
       }
     }
     labels=std::move(local);

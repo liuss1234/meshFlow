@@ -8,10 +8,12 @@
 #include <set>
 #include <stdexcept>
 #include <string>
+#include <unordered_map>
 
 #include <nlohmann/json.hpp>
 
 #include "meshflow/size_hint.hpp"
+#include "spatial_grid.hpp"
 
 namespace meshflow {
 namespace {
@@ -141,6 +143,13 @@ MultiRegionPlan plan_multi_region(const std::vector<GeometryModel>& regions,
 
   const double diagonal = union_diagonal(regions);
   const double tolerance = std::max(diagonal * 1e-6, 1e-9);
+  auto grid_key = [tolerance](const Vec3& point) {
+    return detail::GridKey{std::llround(point.x / tolerance), std::llround(point.y / tolerance),
+                           std::llround(point.z / tolerance)};
+  };
+  auto finite = [](const Vec3& point) {
+    return std::isfinite(point.x) && std::isfinite(point.y) && std::isfinite(point.z);
+  };
   for (std::size_t a = 0; a < regions.size(); ++a) {
     for (std::size_t b = a + 1; b < regions.size(); ++b) {
       std::set<int> used_b;
@@ -150,18 +159,44 @@ MultiRegionPlan plan_multi_region(const std::vector<GeometryModel>& regions,
       pair.region_b = plan.region_names[b];
       pair.selection_a = pair.name;
       pair.selection_b = pair.name;
+      // 重合面质心距离必须 <= tolerance；用均匀网格只查 27 邻域桶，
+      // 把逐面配对的 O(Fa×Fb) 降为近似线性，并保持按原面序取最近匹配的语义。
+      std::unordered_map<detail::GridKey, std::vector<int>, detail::GridKeyHash> buckets;
+      buckets.reserve(regions[b].faces.size() * 2 + 1);
+      for (std::size_t index = 0; index < regions[b].faces.size(); ++index) {
+        const Vec3& centroid = regions[b].faces[index].centroid;
+        if (finite(centroid)) buckets[grid_key(centroid)].push_back(static_cast<int>(index));
+      }
+      std::vector<int> candidates;
       for (const FaceRecord& face_a : regions[a].faces) {
         const FaceRecord* best = nullptr;
         double best_distance = std::numeric_limits<double>::max();
-        for (const FaceRecord& face_b : regions[b].faces) {
-          if (used_b.contains(face_b.id) || !faces_match(face_a, face_b, tolerance)) continue;
-          const Vec3 delta{face_a.centroid.x - face_b.centroid.x,
-                           face_a.centroid.y - face_b.centroid.y,
-                           face_a.centroid.z - face_b.centroid.z};
-          const double distance = vector_norm(delta);
-          if (distance < best_distance) {
-            best_distance = distance;
-            best = &face_b;
+        if (finite(face_a.centroid)) {
+          const detail::GridKey key = grid_key(face_a.centroid);
+          candidates.clear();
+          for (long long dx = -1; dx <= 1; ++dx) {
+            for (long long dy = -1; dy <= 1; ++dy) {
+              for (long long dz = -1; dz <= 1; ++dz) {
+                const auto bucket =
+                    buckets.find(detail::GridKey{key.x + dx, key.y + dy, key.z + dz});
+                if (bucket == buckets.end()) continue;
+                candidates.insert(candidates.end(), bucket->second.begin(), bucket->second.end());
+              }
+            }
+          }
+          std::sort(candidates.begin(), candidates.end());
+          candidates.erase(std::unique(candidates.begin(), candidates.end()), candidates.end());
+          for (int index : candidates) {
+            const FaceRecord& face_b = regions[b].faces[static_cast<std::size_t>(index)];
+            if (used_b.contains(face_b.id) || !faces_match(face_a, face_b, tolerance)) continue;
+            const Vec3 delta{face_a.centroid.x - face_b.centroid.x,
+                             face_a.centroid.y - face_b.centroid.y,
+                             face_a.centroid.z - face_b.centroid.z};
+            const double distance = vector_norm(delta);
+            if (distance < best_distance) {
+              best_distance = distance;
+              best = &face_b;
+            }
           }
         }
         if (best == nullptr) continue;

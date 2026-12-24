@@ -1,5 +1,6 @@
 #include "gmsh_adapter.hpp"
 #include "round.hpp"
+#include "spatial_grid.hpp"
 #include "meshflow/providers.hpp"
 #include <fstream>
 #include <algorithm>
@@ -66,6 +67,23 @@ std::map<int, int> match_surfaces(const GeometryModel& model) {
   gmsh::model::getEntities(entities, 2);
   std::map<int, int> mapping;
   const double diagonal = std::max(model_diagonal(model), 1e-12);
+  // 面质心网格索引：大型模型的每个 gmsh 面实体只查附近网格桶，
+  // 终止条件由“桶外质心距离下界 >= 当前最优得分”严格保证，找不到时回退全扫。
+  const double cell_size = std::max(diagonal / 64.0, 1e-12);
+  auto finite = [](const Vec3& point) {
+    return std::isfinite(point.x) && std::isfinite(point.y) && std::isfinite(point.z);
+  };
+  auto face_key = [cell_size](const Vec3& point) {
+    return detail::GridKey{std::llround(point.x / cell_size),
+                           std::llround(point.y / cell_size),
+                           std::llround(point.z / cell_size)};
+  };
+  std::unordered_map<detail::GridKey, std::vector<int>, detail::GridKeyHash> grid;
+  grid.reserve(model.faces.size() * 2 + 1);
+  for (std::size_t index = 0; index < model.faces.size(); ++index) {
+    const Vec3& centroid = model.faces[index].centroid;
+    if (finite(centroid)) grid[face_key(centroid)].push_back(static_cast<int>(index));
+  }
   for (const auto& [dim, tag] : entities) {
     double mass = 0.0;
     double cx = 0.0;
@@ -78,15 +96,51 @@ std::map<int, int> match_surfaces(const GeometryModel& model) {
       continue;
     }
     const Vec3 target{cx, cy, cz};
-    double best_distance = std::numeric_limits<double>::max();
+    double best_score = std::numeric_limits<double>::max();
     int best_id = -1;
-    for (const FaceRecord& face : model.faces) {
+    auto consider = [&](int index) {
+      const FaceRecord& face = model.faces[static_cast<std::size_t>(index)];
       // Coaxial cylinders have identical centroids; include area in the score.
-      const double distance = norm(face.centroid-target)+diagonal*std::abs(face.area-mass)/
-          std::max({face.area,mass,1e-30});
-      if (distance < best_distance) {
-        best_distance = distance;
+      const double score =
+          norm(Vec3{face.centroid.x - target.x, face.centroid.y - target.y,
+                    face.centroid.z - target.z}) +
+          diagonal * std::abs(face.area - mass) / std::max({face.area, mass, 1e-30});
+      if (best_id < 0 || score < best_score || (score == best_score && face.id < best_id)) {
+        best_score = score;
         best_id = face.id;
+      }
+    };
+    if (finite(target) && !model.faces.empty()) {
+      const detail::GridKey center = face_key(target);
+      bool complete = false;
+      constexpr int kMaxRing = 4;
+      for (int ring = 0; ring <= kMaxRing && !complete; ++ring) {
+        if (ring == 0) {
+          const auto bucket = grid.find(center);
+          if (bucket != grid.end()) {
+            for (int index : bucket->second) consider(index);
+          }
+          continue;
+        }
+        for (int dx = -ring; dx <= ring; ++dx) {
+          for (int dy = -ring; dy <= ring; ++dy) {
+            for (int dz = -ring; dz <= ring; ++dz) {
+              if (std::max({std::abs(dx), std::abs(dy), std::abs(dz)}) != ring) continue;
+              const auto bucket =
+                  grid.find(detail::GridKey{center.x + dx, center.y + dy, center.z + dz});
+              if (bucket == grid.end()) continue;
+              for (int index : bucket->second) consider(index);
+            }
+          }
+        }
+        // 搜索完半径 ring 的壳层后，未搜索面与 target 的质心距离至少为 ring*cell_size；
+        // 用严格小于保证与当前最优得分相等的更小 face id 仍会被检查到。
+        if (best_id >= 0 && best_score < ring * cell_size) complete = true;
+      }
+      if (!complete) {
+        for (std::size_t index = 0; index < model.faces.size(); ++index) {
+          consider(static_cast<int>(index));
+        }
       }
     }
     if (best_id >= 0) {
@@ -95,7 +149,7 @@ std::map<int, int> match_surfaces(const GeometryModel& model) {
       const bool area_matches =
           face != nullptr &&
           std::abs(face->area - mass) <= 1e-6 * std::max(std::abs(face->area), 1.0);
-      if (best_distance <= 1e-3 * diagonal || area_matches) {
+      if (best_score <= 1e-3 * diagonal || area_matches) {
         mapping[tag] = best_id;
       }
     }

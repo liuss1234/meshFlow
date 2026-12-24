@@ -1,5 +1,6 @@
 #include "meshflow/checks.hpp"
 #include "boundary_ring.hpp"
+#include "spatial_grid.hpp"
 
 #include <algorithm>
 #include <array>
@@ -61,23 +62,6 @@ std::uint64_t edge_key(int a, int b) {
   const std::uint32_t high = static_cast<std::uint32_t>(std::max(a, b));
   return (static_cast<std::uint64_t>(low) << 32) | high;
 }
-
-// 空间哈希桶键：用于近重合点检测，避免量化分桶边界漏检。
-struct GridKey {
-  long long x = 0;
-  long long y = 0;
-  long long z = 0;
-  bool operator==(const GridKey&) const = default;
-};
-
-struct GridKeyHash {
-  std::size_t operator()(const GridKey& key) const noexcept {
-    std::uint64_t hash = static_cast<std::uint64_t>(key.x) * 0x9e3779b97f4a7c15ULL;
-    hash ^= static_cast<std::uint64_t>(key.y) * 0xc2b2ae3d27d4eb4fULL + (hash << 6) + (hash >> 2);
-    hash ^= static_cast<std::uint64_t>(key.z) * 0x165667b19e3779f9ULL + (hash << 6) + (hash >> 2);
-    return static_cast<std::size_t>(hash ^ (hash >> 32));
-  }
-};
 
 double scaled_jacobian(const std::vector<Vec3>& points, const Cell& cell,
                        const std::vector<std::vector<int>>& faces) {
@@ -657,17 +641,19 @@ CheckReport check_mesh(const PolyMesh& mesh, const Criteria& criteria,int target
       right = find_point(right);
       if (left != right) parent[static_cast<std::size_t>(left)] = right;
     };
-    std::unordered_map<GridKey, std::vector<int>, GridKeyHash> buckets;
+    std::unordered_map<detail::GridKey, std::vector<int>, detail::GridKeyHash> buckets;
     buckets.reserve(point_count * 2 + 1);
     const double tolerance2 = tolerance * tolerance;
     for (std::size_t index = 0; index < point_count; ++index) {
       const Vec3& point = mesh.points[index];
-      const GridKey key{std::llround(point.x / tolerance), std::llround(point.y / tolerance),
-                        std::llround(point.z / tolerance)};
+      const detail::GridKey key{std::llround(point.x / tolerance),
+                                std::llround(point.y / tolerance),
+                                std::llround(point.z / tolerance)};
       for (long long dx = -1; dx <= 1; ++dx) {
         for (long long dy = -1; dy <= 1; ++dy) {
           for (long long dz = -1; dz <= 1; ++dz) {
-            const auto bucket = buckets.find(GridKey{key.x + dx, key.y + dy, key.z + dz});
+            const auto bucket =
+                buckets.find(detail::GridKey{key.x + dx, key.y + dy, key.z + dz});
             if (bucket == buckets.end()) continue;
             for (int other : bucket->second) {
               const Vec3& candidate = mesh.points[static_cast<std::size_t>(other)];
