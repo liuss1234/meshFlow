@@ -1,0 +1,713 @@
+#include "Viewport.hpp"
+
+#include <QMatrix4x4>
+#include <QMouseEvent>
+#include <QApplication>
+#include <QPainter>
+#include <QLinearGradient>
+#include <QOpenGLBuffer>
+#include <QOpenGLShaderProgram>
+#include <QOpenGLVertexArrayObject>
+#include <QVector3D>
+#include <QWheelEvent>
+#include <QtMath>
+#include <QDebug>
+
+#include <algorithm>
+#include <array>
+#include <cmath>
+#include <limits>
+
+namespace {
+
+// 轨道相机俯仰上限（略小于 90°）：避免与 up 向量共线，同时从 Top 视图起步时
+// 不会出现大角度翻转。
+constexpr float kMaxOrbitPitch = 1.553343034f;
+
+constexpr const char* kVertexShader = R"(
+attribute vec3 aPos;
+attribute vec3 aNormal;
+attribute vec3 aColor;
+uniform mat4 uMVP;
+varying vec3 vNormal;
+varying vec3 vColor;
+void main() {
+  vNormal = aNormal;
+  vColor = aColor;
+  gl_Position = uMVP * vec4(aPos, 1.0);
+}
+)";
+
+constexpr const char* kFragmentShader = R"(
+varying vec3 vNormal;
+varying vec3 vColor;
+void main() {
+  vec3 light = normalize(vec3(0.35, 0.65, 0.72));
+  float shade = length(vNormal) > 0.5
+      ? 0.57 + 0.43 * abs(dot(normalize(vNormal), light))
+      : 1.0;
+  gl_FragColor = vec4(vColor * shade, 1.0);
+}
+)";
+
+QVector3D to_vector(const meshflow::Vec3& value) {
+  return {static_cast<float>(value.x), static_cast<float>(value.y),
+          static_cast<float>(value.z)};
+}
+
+bool ray_triangle(const QVector3D& origin, const QVector3D& direction, const QVector3D& a,
+                  const QVector3D& b, const QVector3D& c, float* distance) {
+  const float epsilon = 1e-7f;
+  const QVector3D edge1 = b - a;
+  const QVector3D edge2 = c - a;
+  const QVector3D p_vector = QVector3D::crossProduct(direction, edge2);
+  const float determinant = QVector3D::dotProduct(edge1, p_vector);
+  if (std::abs(determinant) <= epsilon * edge1.length() * edge2.length()) {
+    return false;
+  }
+  const float inverse = 1.0f / determinant;
+  const QVector3D t_vector = origin - a;
+  const float u = QVector3D::dotProduct(t_vector, p_vector) * inverse;
+  if (u < -epsilon || u > 1.0f + epsilon) {
+    return false;
+  }
+  const QVector3D q_vector = QVector3D::crossProduct(t_vector, edge1);
+  const float v = QVector3D::dotProduct(direction, q_vector) * inverse;
+  if (v < -epsilon || u + v > 1.0f + epsilon) {
+    return false;
+  }
+  const float t = QVector3D::dotProduct(edge2, q_vector) * inverse;
+  if (t <= epsilon) {
+    return false;
+  }
+  *distance = t;
+  return true;
+}
+
+}  // namespace
+
+Viewport::Viewport(QWidget* parent) : QOpenGLWidget(parent) {
+  setMinimumSize(420, 320);
+  setMouseTracking(false);
+  setFocusPolicy(Qt::StrongFocus);
+}
+
+Viewport::~Viewport() {
+  makeCurrent();
+  delete program_;
+  delete surface_vao_;
+  delete surface_buffer_;
+  delete edge_vao_;
+  delete edge_buffer_;
+  doneCurrent();
+}
+
+void Viewport::setHighlights(std::vector<std::vector<meshflow::Vec3>> loops) {
+  highlights_ = std::move(loops);
+  update();
+}
+
+void Viewport::setContent(ViewportContent content, bool fit) {
+  highlights_.clear();
+  if (content.section && (fit || !content_.section))
+    setViewPreset(content.section_axis==0?ViewPreset::Right:content.section_axis==1?ViewPreset::Front:ViewPreset::Top);
+  if (!content.section && content_.section) setViewPreset(ViewPreset::Isometric);
+  if (content.section && !fit && !content.points.empty())
+    target_[content.section_axis]=to_vector(content.points.front())[content.section_axis];
+  content_ = std::move(content);
+  updateSceneBounds();
+  selected_groups_.clear();
+  hidden_groups_.clear();
+  if (fit) fitView();
+  rebuildBuffers();
+  update();
+}
+
+void Viewport::clearContent() {
+  highlights_.clear();
+  content_ = ViewportContent{};
+  updateSceneBounds();
+  selected_groups_.clear();
+  hidden_groups_.clear();
+  surface_vertices_.clear();
+  edge_vertices_.clear();
+  dirty_ = true;
+  update();
+}
+
+bool Viewport::isGroupHidden(int group) const {
+  return std::binary_search(hidden_groups_.begin(), hidden_groups_.end(), group);
+}
+
+void Viewport::setHiddenGroups(const std::vector<int>& groups) {
+  highlights_.clear();
+  hidden_groups_ = groups;
+  std::sort(hidden_groups_.begin(), hidden_groups_.end());
+  hidden_groups_.erase(std::unique(hidden_groups_.begin(), hidden_groups_.end()),
+                       hidden_groups_.end());
+  if (!selected_groups_.empty() &&
+      std::any_of(selected_groups_.begin(), selected_groups_.end(),
+                  [this](int group) { return isGroupHidden(group); })) {
+    selected_groups_.erase(
+        std::remove_if(selected_groups_.begin(), selected_groups_.end(),
+                       [this](int group) { return isGroupHidden(group); }),
+        selected_groups_.end());
+  }
+  rebuildBuffers();
+  update();
+}
+
+void Viewport::showAllGroups() {
+  if (hidden_groups_.empty()) {
+    return;
+  }
+  hidden_groups_.clear();
+  rebuildBuffers();
+  update();
+}
+
+void Viewport::setSelectedGroup(int group) {
+  const std::vector<int> next = group >= 0 ? std::vector<int>{group} : std::vector<int>{};
+  setSelectedGroups(next);
+}
+
+void Viewport::setSelectedGroups(const std::vector<int>& groups) {
+  if (groups == selected_groups_) {
+    return;
+  }
+  selected_groups_ = groups;
+  std::sort(selected_groups_.begin(), selected_groups_.end());
+  selected_groups_.erase(std::unique(selected_groups_.begin(), selected_groups_.end()),
+                         selected_groups_.end());
+  rebuildBuffers();
+  update();
+}
+
+void Viewport::setShowEdges(bool visible) {
+  show_edges_ = visible;
+  update();
+}
+
+QVector3D Viewport::eyePosition() const {
+  const float cos_pitch = std::cos(pitch_);
+  return target_ + distance_ * QVector3D(cos_pitch * std::cos(yaw_),
+                                         cos_pitch * std::sin(yaw_),
+                                         std::sin(pitch_));
+}
+
+QVector3D Viewport::forwardDirection() const {
+  const float cos_pitch = std::cos(pitch_);
+  return QVector3D(-cos_pitch * std::cos(yaw_), -cos_pitch * std::sin(yaw_),
+                   -std::sin(pitch_));
+}
+
+QMatrix4x4 Viewport::projectionMatrix() const {
+  // CAD 正交投影：平移相机时近远点缩放一致，不会产生透视视差导致的“轻微转动”。
+  constexpr float kHalfFovRadians = 21.0f * 3.14159265358979323846f / 180.0f;
+  const float aspect = static_cast<float>(width()) / std::max(height(), 1);
+  const float half_height = distance_ * std::tan(kHalfFovRadians);
+  const float half_width = half_height * aspect;
+  // 裁剪范围必须覆盖整个场景相对当前相机目标的深度；否则放大时近裁剪面会切掉前方网格。
+  const float covering_radius = scene_radius_ + (target_ - scene_center_).length();
+  const float margin = std::max(covering_radius * 0.1f, 1e-4f);
+  const float near_plane = distance_ - covering_radius - margin;
+  const float far_plane = distance_ + covering_radius + margin;
+  QMatrix4x4 projection;
+  projection.ortho(-half_width, half_width, -half_height, half_height, near_plane, far_plane);
+  return projection;
+}
+
+void Viewport::updateSceneBounds() {
+  if (content_.points.empty()) {
+    scene_center_ = {0, 0, 0};
+    scene_radius_ = 1.0f;
+    return;
+  }
+  QVector3D lower = to_vector(content_.points.front());
+  QVector3D upper = lower;
+  for (const auto& point : content_.points) {
+    const QVector3D current = to_vector(point);
+    for (int axis = 0; axis < 3; ++axis) {
+      lower[axis] = std::min(lower[axis], current[axis]);
+      upper[axis] = std::max(upper[axis], current[axis]);
+    }
+  }
+  scene_center_ = (lower + upper) * 0.5f;
+  scene_radius_ = std::max((upper - lower).length() * 0.5f, 1e-6f);
+}
+
+QMatrix4x4 Viewport::viewMatrix() const {
+  QMatrix4x4 view;
+  view.lookAt(eyePosition(), target_, up_);
+  return view;
+}
+
+void Viewport::setViewPreset(ViewPreset preset) {
+  constexpr float kPi = 3.14159265358979323846f;
+  switch (preset) {
+    case ViewPreset::Front:
+      yaw_ = -kPi / 2.0f;
+      pitch_ = 0.0f;
+      up_ = QVector3D(0, 0, 1);
+      break;
+    case ViewPreset::Right:
+      yaw_ = 0.0f;
+      pitch_ = 0.0f;
+      up_ = QVector3D(0, 0, 1);
+      break;
+    case ViewPreset::Top:
+      // 与从接近俯视时使用 up=(0,0,1) 的轨道姿态对齐（屏幕右为 +X、上为 +Y），
+      // 第一次左键拖动不会发生 90° 滚转跳变。
+      yaw_ = -kPi / 2.0f;
+      pitch_ = kPi / 2.0f;
+      up_ = QVector3D(0, 1, 0);
+      break;
+    case ViewPreset::Isometric:
+      yaw_ = 0.78f;
+      pitch_ = 0.42f;
+      up_ = QVector3D(0, 0, 1);
+      break;
+  }
+  update();
+}
+
+QVector3D Viewport::groupColor(int group, bool selected) const {
+  if (selected) {
+    return {1.0f, 0.55f, 0.12f};
+  }
+  static const std::array<QVector3D, 12> palette = {
+      QVector3D(0.30f, 0.55f, 0.82f), QVector3D(0.36f, 0.68f, 0.48f),
+      QVector3D(0.78f, 0.45f, 0.38f), QVector3D(0.58f, 0.47f, 0.75f),
+      QVector3D(0.72f, 0.66f, 0.34f), QVector3D(0.34f, 0.70f, 0.72f),
+      QVector3D(0.66f, 0.42f, 0.58f), QVector3D(0.50f, 0.60f, 0.36f),
+      QVector3D(0.45f, 0.52f, 0.80f), QVector3D(0.76f, 0.56f, 0.30f),
+      QVector3D(0.40f, 0.64f, 0.58f), QVector3D(0.62f, 0.44f, 0.44f)};
+  if (group < 0) {
+    return {0.62f, 0.66f, 0.72f};
+  }
+  return palette[static_cast<std::size_t>(group) % palette.size()];
+}
+
+void Viewport::fitView(bool align_patch) {
+  if (content_.points.empty()) {
+    target_ = {0, 0, 0};
+    distance_ = 10.0f;
+    return;
+  }
+  // Hidden patches must not determine the zoom level of an isolated wall.
+  QVector3D lower,upper,normal;
+  bool empty=true;
+  auto include=[&](const QVector3D& current) {
+    if (empty) {lower=upper=current;empty=false;}
+    for (int k=0;k<3;++k) {
+      lower[k]=std::min(lower[k],current[k]);
+      upper[k]=std::max(upper[k],current[k]);
+    }
+  };
+  if (hidden_groups_.empty() && !align_patch) {
+    for (const auto& point:content_.points) include(to_vector(point));
+  } else {
+    for (const auto& t:content_.triangles) if (!isGroupHidden(t.group)) {
+      const auto a=to_vector(content_.points[t.nodes[0]]), b=to_vector(content_.points[t.nodes[1]]),
+                 c=to_vector(content_.points[t.nodes[2]]);
+      include(a);include(b);include(c);
+      normal+=QVector3D::crossProduct(b-a,c-a);
+    }
+    if (empty) return;
+    if (align_patch && normal.lengthSquared()>1.e-24f) {
+      const float horizontal=std::hypot(normal.x(),normal.y());
+      if (horizontal<1.e-6f) {
+        const float kPi=3.14159265358979323846f;
+        yaw_=normal.z()>=0.0f?-kPi/2.0f:kPi/2.0f;
+        pitch_=normal.z()>=0.0f?kPi/2.0f:-kPi/2.0f;
+        up_=QVector3D(0,1,0);
+      } else {
+        yaw_=std::atan2(normal.y(),normal.x());
+        pitch_=std::atan2(normal.z(),horizontal);
+        up_=QVector3D(0,0,1);
+      }
+    }
+  }
+  target_ = (lower + upper) * 0.5f;
+  const float diagonal = (upper - lower).length();
+  distance_ = std::max(diagonal * (content_.show_materials ? 1.23f : 1.58f), 1e-4f);
+  if (content_.section) {
+    const float aspect=static_cast<float>(width())/std::max(height(),1);
+    const auto span=upper-lower;
+    const float h=content_.section_axis==2?span.y():span.z();
+    const float w=content_.section_axis==0?span.y():span.x();
+    distance_=std::max(1.0e-4f,1.43f*std::max(h,w/aspect));
+  }
+}
+
+void Viewport::rebuildBuffers() {
+  surface_vertices_.clear();
+  edge_vertices_.clear();
+
+  for (const ViewportContent::Triangle& triangle : content_.triangles) {
+    if (isGroupHidden(triangle.group)) {
+      continue;
+    }
+    const QVector3D a = to_vector(content_.points[static_cast<std::size_t>(triangle.nodes[0])]);
+    const QVector3D b = to_vector(content_.points[static_cast<std::size_t>(triangle.nodes[1])]);
+    const QVector3D c = to_vector(content_.points[static_cast<std::size_t>(triangle.nodes[2])]);
+    QVector3D normal;
+    const QVector3D face_normal = to_vector(triangle.normal);
+    if (face_normal.lengthSquared() > 0.0f) {
+      normal = face_normal * (1.f / std::sqrt(face_normal.lengthSquared()));
+    } else {
+      normal = QVector3D::crossProduct(b - a, c - a);
+      if (normal.lengthSquared() > 0.0f) {
+        // Small faces use metre coordinates; Qt may treat a tiny normal as zero.
+        normal *= 1.f / std::sqrt(normal.lengthSquared());
+      }
+    }
+    const bool selected =
+        std::binary_search(selected_groups_.begin(), selected_groups_.end(), triangle.group);
+    QVector3D color = groupColor(triangle.group, selected);
+    if (!selected && triangle.material!=ViewportContent::Patch) {
+      const float level=static_cast<float>(triangle.entity%5)*.018f;
+      color=triangle.material==ViewportContent::Transition ? QVector3D(.73f,.39f,.89f)
+            : triangle.material==ViewportContent::Prism ? QVector3D(1.f,.66f+level,.26f)
+                                                    : QVector3D(.49f+level,.78f+level,.94f);
+    }
+    if (content_.section) normal={}; // flat colors for a 2-D section
+    const float boost = selected ? 1.08f : 1.0f;
+    MeshVertex vertices[3];
+    const QVector3D positions[3] = {a, b, c};
+    for (int index = 0; index < 3; ++index) {
+      vertices[index].position = {positions[index].x(), positions[index].y(),
+                                  positions[index].z()};
+      vertices[index].normal = {normal.x(), normal.y(), normal.z()};
+      vertices[index].color = {std::min(color.x() * boost, 1.0f),
+                               std::min(color.y() * boost, 1.0f),
+                               std::min(color.z() * boost, 1.0f)};
+      surface_vertices_.push_back(vertices[index]);
+    }
+  }
+
+  for (std::size_t loop_index = 0; loop_index < content_.boundary_loops.size(); ++loop_index) {
+    const std::vector<int>& loop = content_.boundary_loops[loop_index];
+    const int loop_group =
+        loop_index < content_.boundary_groups.size()
+            ? content_.boundary_groups[loop_index]
+            : -1;
+    if (loop_group >= 0 && isGroupHidden(loop_group)) {
+      continue;
+    }
+    if (loop.size() < 2) {
+      continue;
+    }
+    const QVector3D edge_color{0.075f, 0.13f, 0.19f};
+    for (std::size_t index = 0; index < loop.size(); ++index) {
+      const int first = loop[index];
+      const int second = loop[(index + 1) % loop.size()];
+      const QVector3D a = to_vector(content_.points[static_cast<std::size_t>(first)]);
+      const QVector3D b = to_vector(content_.points[static_cast<std::size_t>(second)]);
+      MeshVertex va{};
+      MeshVertex vb{};
+      va.position = {a.x(), a.y(), a.z()};
+      vb.position = {b.x(), b.y(), b.z()};
+      va.color = {edge_color.x(), edge_color.y(), edge_color.z()};
+      vb.color = va.color;
+      edge_vertices_.push_back(va);
+      edge_vertices_.push_back(vb);
+    }
+  }
+  dirty_ = true;
+}
+
+void Viewport::initializeGL() {
+  initializeOpenGLFunctions();
+  glClearColor(0.93f, 0.94f, 0.96f, 1.0f);
+  glEnable(GL_DEPTH_TEST);
+  glDisable(GL_CULL_FACE);
+
+  program_ = new QOpenGLShaderProgram(this);
+  if (!program_->addShaderFromSourceCode(QOpenGLShader::Vertex, kVertexShader) ||
+      !program_->addShaderFromSourceCode(QOpenGLShader::Fragment, kFragmentShader)) {
+    qWarning() << "shader compile failed:" << program_->log();
+  }
+  program_->bindAttributeLocation("aPos", 0);
+  program_->bindAttributeLocation("aNormal", 1);
+  program_->bindAttributeLocation("aColor", 2);
+  if (!program_->link()) {
+    qWarning() << "shader link failed:" << program_->log();
+  }
+
+  surface_vao_ = new QOpenGLVertexArrayObject(this);
+  surface_vao_->create();
+  surface_buffer_ = new QOpenGLBuffer(QOpenGLBuffer::VertexBuffer);
+  surface_buffer_->create();
+
+  edge_vao_ = new QOpenGLVertexArrayObject(this);
+  edge_vao_->create();
+  edge_buffer_ = new QOpenGLBuffer(QOpenGLBuffer::VertexBuffer);
+  edge_buffer_->create();
+}
+
+void Viewport::uploadBuffers() {
+  if (!dirty_) {
+    return;
+  }
+  dirty_ = false;
+
+  surface_vertex_count_ = static_cast<int>(surface_vertices_.size());
+  surface_vao_->bind();
+  surface_buffer_->bind();
+  surface_buffer_->allocate(surface_vertices_.data(),
+                            static_cast<int>(surface_vertices_.size() * sizeof(MeshVertex)));
+  glEnableVertexAttribArray(0);
+  glVertexAttribPointer(0, 3, GL_FLOAT, GL_FALSE, sizeof(MeshVertex),
+                        reinterpret_cast<void*>(offsetof(MeshVertex, position)));
+  glEnableVertexAttribArray(1);
+  glVertexAttribPointer(1, 3, GL_FLOAT, GL_FALSE, sizeof(MeshVertex),
+                        reinterpret_cast<void*>(offsetof(MeshVertex, normal)));
+  glEnableVertexAttribArray(2);
+  glVertexAttribPointer(2, 3, GL_FLOAT, GL_FALSE, sizeof(MeshVertex),
+                        reinterpret_cast<void*>(offsetof(MeshVertex, color)));
+  surface_vao_->release();
+
+  edge_vertex_count_ = static_cast<int>(edge_vertices_.size());
+  edge_vao_->bind();
+  edge_buffer_->bind();
+  edge_buffer_->allocate(edge_vertices_.data(),
+                         static_cast<int>(edge_vertices_.size() * sizeof(MeshVertex)));
+  glEnableVertexAttribArray(0);
+  glVertexAttribPointer(0, 3, GL_FLOAT, GL_FALSE, sizeof(MeshVertex),
+                        reinterpret_cast<void*>(offsetof(MeshVertex, position)));
+  glEnableVertexAttribArray(1);
+  glVertexAttribPointer(1, 3, GL_FLOAT, GL_FALSE, sizeof(MeshVertex),
+                        reinterpret_cast<void*>(offsetof(MeshVertex, normal)));
+  glEnableVertexAttribArray(2);
+  glVertexAttribPointer(2, 3, GL_FLOAT, GL_FALSE, sizeof(MeshVertex),
+                        reinterpret_cast<void*>(offsetof(MeshVertex, color)));
+  edge_vao_->release();
+}
+
+void Viewport::resizeGL(int width, int height) {
+  glViewport(0, 0, width, height);
+}
+
+void Viewport::paintGL() {
+  if (!program_ || !program_->isLinked()) return;
+  QPainter painter(this);
+  QLinearGradient gradient(0, 0, 0, height());
+  gradient.setColorAt(0, QColor("#c6d1e2"));
+  gradient.setColorAt(1, QColor("#fcfdff"));
+  painter.fillRect(rect(), gradient);
+  painter.beginNativePainting();
+  glEnable(GL_DEPTH_TEST);
+  glDepthMask(GL_TRUE);
+  glClear(GL_DEPTH_BUFFER_BIT);
+  uploadBuffers();
+
+  const QMatrix4x4 projection = projectionMatrix();
+  const QMatrix4x4 mvp = projection * viewMatrix();
+
+  program_->bind();
+  program_->setUniformValue("uMVP", mvp);
+
+  if (surface_vertex_count_ > 0) {
+    glEnable(GL_POLYGON_OFFSET_FILL);
+    glPolygonOffset(1.0f, 1.0f);
+    surface_vao_->bind();
+    glDrawArrays(GL_TRIANGLES, 0, surface_vertex_count_);
+    surface_vao_->release();
+    glDisable(GL_POLYGON_OFFSET_FILL);
+  }
+  if (show_edges_ && edge_vertex_count_ > 0) {
+    glLineWidth(1.0f);
+    edge_vao_->bind();
+    glDrawArrays(GL_LINES, 0, edge_vertex_count_);
+    edge_vao_->release();
+  }
+  program_->release();
+  glDisable(GL_DEPTH_TEST);
+  painter.endNativePainting();
+  painter.setRenderHint(QPainter::Antialiasing);
+  if (content_.show_materials) {
+    painter.save();
+    auto font=painter.font(); font.setPixelSize(13); painter.setFont(font);
+    painter.setPen(QColor("#abbccd")); painter.setBrush(QColor(255,255,255,235));
+    const int rows=content_.show_transitions?3:2;
+    painter.drawRoundedRect(QRectF(14,14,119,14+24*rows),4,4);
+    for (int i=0; i<rows; ++i) {
+      const int y=24+24*i;
+      painter.setPen(QColor("#44566b")); painter.setBrush(QColor(i==2?"#ba63e3":i?"#ffb345":"#8bceef"));
+      painter.drawRect(26,y,14,14); painter.setPen(QColor("#183550"));
+      painter.drawText(49,y+12,i==2?"阶梯过渡":i?"边界层":"核心网格");
+    }
+    painter.restore();
+  }
+  // Draw quality picks after the depth-tested mesh, including buried faces.
+  if (!highlights_.empty()) {
+    // Rasterize the small diagnostic overlay independently of GL stencil support.
+    QImage overlay(size()*devicePixelRatioF(), QImage::Format_ARGB32_Premultiplied);
+    overlay.setDevicePixelRatio(devicePixelRatioF());
+    overlay.fill(Qt::transparent);
+    QPainter marks(&overlay);
+    marks.setRenderHint(QPainter::Antialiasing);
+    for (const auto& loop : highlights_) {
+      QPolygonF polygon;
+      for (const auto& p : loop) {
+        const auto clip = mvp * QVector4D(to_vector(p),1);
+        if (clip.w() <= 0) { polygon.clear(); break; }
+        polygon << QPointF(width() * .5 * (1+clip.x()/clip.w()),
+                           height() * .5 * (1-clip.y()/clip.w()));
+      }
+      if (polygon.size()<3) continue;
+      marks.setBrush(Qt::NoBrush);
+      marks.setPen(QPen(QColor(255,255,255,210),4));
+      marks.drawPolygon(polygon);
+      marks.setBrush(QColor(255,102,0,85));
+      marks.setPen(QPen(QColor("#dd3014"),2));
+      marks.drawPolygon(polygon);
+    }
+    marks.end();
+    painter.drawImage(QPoint(0,0),overlay);
+  }
+  if (content_.triangles.empty()) {
+    painter.setPen(QColor("#526982"));
+    auto font = painter.font(); font.setPixelSize(16); painter.setFont(font);
+    painter.drawText(rect(), Qt::AlignCenter, "从左侧工作流程导入几何，或打开已有网格");
+  }
+  // 将三个世界基向量旋转至相机空间，按深度由远及近绘制。
+  struct Axis { QVector3D dir; QColor color; QString text; };
+  const auto view = viewMatrix();
+  std::array<Axis,3> axes{{{view.mapVector({1,0,0}), QColor("#bc3426"), "X"},
+                           {view.mapVector({0,1,0}), QColor("#138349"), "Y"},
+                           {view.mapVector({0,0,1}), QColor("#235ecd"), "Z"}}};
+  std::sort(axes.begin(), axes.end(), [](const auto& a, const auto& b){return a.dir.z()<b.dir.z();});
+  const QPointF origin(width()-57, height()-56);
+  auto font = painter.font(); font.setBold(true); font.setPixelSize(12); painter.setFont(font);
+  for (const auto& axis : axes) {
+    const QPointF d(axis.dir.x(), -axis.dir.y());
+    painter.setPen(QPen(axis.color,2.3,Qt::SolidLine,Qt::RoundCap));
+    painter.setBrush(axis.color);
+    if (QPointF::dotProduct(d,d) < .02) {
+      painter.drawEllipse(origin,3,3);
+      continue;
+    }
+    const QPointF n(-d.y(),d.x());
+    painter.drawLine(origin,origin+31*d);
+    painter.drawPolygon(QPolygonF{origin+33*d, origin+27*d+2*n, origin+27*d-2*n});
+    painter.drawText(origin + 43*d + QPointF(-4,4), axis.text);
+  }
+  painter.setPen(Qt::white); painter.setBrush(QColor("#425a72")); painter.drawEllipse(origin,4,4);
+}
+
+QVector3D Viewport::unproject(const QPoint& position, float depth) const {
+  const QMatrix4x4 projection = projectionMatrix();
+  const QMatrix4x4 view = viewMatrix();
+  const qreal dpr = devicePixelRatioF();
+  const QRect viewport(0, 0, static_cast<int>(width() * dpr),
+                       static_cast<int>(height() * dpr));
+  const QVector3D mapped(position.x() * dpr, (height() - position.y()) * dpr, depth);
+  return mapped.unproject(view, projection, viewport);
+}
+
+bool Viewport::pickAt(const QPoint& position, int* group, int* entity) const {
+  if (content_.triangles.empty()) {
+    return false;
+  }
+  const QVector3D near_point = unproject(position, 0.0f);
+  const QVector3D far_point = unproject(position, 1.0f);
+  const QVector3D origin = near_point;
+  const QVector3D direction = (far_point - near_point).normalized();
+
+  float best = std::numeric_limits<float>::max();
+  int best_index = -1;
+  for (std::size_t index = 0; index < content_.triangles.size(); ++index) {
+    const auto& triangle = content_.triangles[index];
+    if (isGroupHidden(triangle.group)) {
+      continue;
+    }
+    const QVector3D a = to_vector(content_.points[static_cast<std::size_t>(triangle.nodes[0])]);
+    const QVector3D b = to_vector(content_.points[static_cast<std::size_t>(triangle.nodes[1])]);
+    const QVector3D c = to_vector(content_.points[static_cast<std::size_t>(triangle.nodes[2])]);
+    float distance = 0.0f;
+    if (ray_triangle(origin, direction, a, b, c, &distance) && distance < best) {
+      best = distance;
+      best_index = static_cast<int>(index);
+    }
+  }
+  if (best_index < 0) {
+    return false;
+  }
+  const auto& hit=content_.triangles[static_cast<std::size_t>(best_index)];
+  *group=hit.group;
+  *entity=hit.entity;
+  return true;
+}
+
+void Viewport::mousePressEvent(QMouseEvent* event) {
+  press_mouse_ = last_mouse_ = event->pos();
+  dragging_ = true;
+  moved_ = false;
+  drag_button_ = event->button();
+}
+
+void Viewport::mouseReleaseEvent(QMouseEvent* event) {
+  dragging_ = false;
+  if (!moved_ && event->button() == Qt::LeftButton && !(event->modifiers() & Qt::ShiftModifier)) {
+    int group = -1;
+    int entity = -1;
+    if (pickAt(event->pos(), &group, &entity)) {
+      setSelectedGroup(group);
+      emit entityPicked(group, entity);
+    } else {
+      setSelectedGroup(-1);
+      emit nothingPicked();
+    }
+  }
+}
+
+void Viewport::mouseMoveEvent(QMouseEvent* event) {
+  if (!dragging_) {
+    return;
+  }
+  if (!moved_ && (event->pos() - press_mouse_).manhattanLength() < QApplication::startDragDistance()) return;
+  moved_ = true;
+  const QPoint delta = event->pos() - last_mouse_;
+  last_mouse_ = event->pos();
+
+  if (drag_button_ == Qt::LeftButton) {
+    up_ = QVector3D(0,0,1);
+    // 模型跟随鼠标（抓取旋转）：向右拖动时相机向左绕，向下拖动时相机抬高。
+    yaw_ -= delta.x() * 0.008f;
+    pitch_ = std::clamp(pitch_ + delta.y() * 0.008f, -kMaxOrbitPitch, kMaxOrbitPitch);
+    update();
+  } else if (drag_button_ == Qt::RightButton || drag_button_ == Qt::MiddleButton) {
+    // 正交投影下按像素 1:1 平移；只移动 target，不修改 yaw/pitch/up，镜头朝向严格不变。
+    constexpr float kHalfFovRadians = 21.0f * 3.14159265358979323846f / 180.0f;
+    const float scale = 2.0f * distance_ * std::tan(kHalfFovRadians) /
+                        static_cast<float>(std::max(height(), 1));
+    const QVector3D forward = forwardDirection();
+    const QVector3D right = QVector3D::crossProduct(forward, up_).normalized();
+    const QVector3D up = QVector3D::crossProduct(right, forward).normalized();
+    target_ -= right * (delta.x() * scale);
+    target_ += up * (delta.y() * scale);
+    update();
+  }
+}
+
+void Viewport::wheelEvent(QWheelEvent* event) {
+  const int steps = event->angleDelta().y();
+  if (steps == 0) {
+    return;
+  }
+  const float before=distance_;
+  distance_=std::clamp(before*std::exp(-steps/1200.f),1e-4f,1e9f);
+  // 正交投影下让鼠标位置下的世界点保持不动：以指针为缩放中心补偿视图目标。
+  if (height()>0 && !content_.points.empty()) {
+    const auto forward=forwardDirection();
+    const auto right=QVector3D::crossProduct(forward,up_).normalized();
+    const auto up=QVector3D::crossProduct(right,forward).normalized();
+    const auto d=event->position()-QPointF(width()*.5,height()*.5);
+    constexpr float kHalfFovRadians=21.0f*3.14159265358979323846f/180.0f;
+    const float scale=2*std::tan(kHalfFovRadians)*(before-distance_)/height();
+    target_+=(right*d.x()-up*d.y())*scale;
+  }
+  update();
+}

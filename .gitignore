@@ -1,0 +1,29 @@
+.screenshots/
+.trae-html-share-packages/
+Thumbs.db
+Desktop.ini
+*.tmp
+__pycache__/
+*.py[cod]
+.pytest_cache/
+*.egg-info/
+
+# 原生工程构建产物（含 dist/ 运行时 DLL，体积大，不入库）
+native/build/
+/native/build/
+
+# MeshFlow 运行时临时案例与演示输出（只保留演示几何和配方）
+.case.meshflow-*/
+/case/
+meshflow/case/
+meshflow/.demo/box_new/
+meshflow/.demo/case/
+meshflow/.demo/cylinder_case/
+meshflow/.demo/cylinder_new/
+meshflow/.demo/fan_case/
+meshflow/.demo/fan_native_case/
+meshflow/.demo/fan_poly_case/
+meshflow/.demo/sphere_case/
+meshflow/.demo/sphere_new/
+meshflow/.demo/poly/case/
+meshflow/.demo/poly/native_case/

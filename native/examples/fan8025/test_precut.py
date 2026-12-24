@@ -1,0 +1,74 @@
+"""Run with Python -B, NumPy and Shapely. No CAD kernel or solver needed."""
+
+import unittest
+import numpy as np
+import shapely as sh
+from assemble import Cuts
+from precut import _geometry, _quality, coalesce
+
+
+class TestPort(unittest.TestCase):
+    def test_actual_intersection_is_propagated(self):
+        p = np.array([[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [1.0, 0.0, 1.0], [0.0, 0.0, 1.0], [0.0, 1.0, 0.0]])
+        c = Cuts(p)
+        c.register([0, 1, 2, 3], 0.0)
+        groups = list(c.split([0, 1, 2, 3], 0.0, [("flow", sh.box(-1.0, -1.0, 0.37, 2.0))], "solid"))
+        self.assertEqual({name for name, _ in groups}, {"flow", "solid"})
+        points = np.vstack([p, c.added])
+        self.assertAlmostEqual(sum(sh.Polygon(points[f][:, [0, 2]]).area for _, f in groups), 1.0)
+        (node,) = c.edges[0, 1]
+        self.assertEqual(c.propagate([1, 0, 4]), [1, node, 0, 4])
+        self.assertTrue(all(node in row for _, row in groups))
+
+    def test_weight_is_not_the_volume_centroid(self):
+        # Left box thickness 0.06, right 1. Additional collinear edge
+        # vertices change the interpolation weight, not the two volumes.
+        p = np.array(
+            [[x, y, z] for x in [-0.06, 0.0, 1.0] for y, z in [(0, 0), (1, 0), (1, 1), (0, 1)]]
+            + [[1.0, 0.3, 0.0], [1.0, 0.7, 0.0]]
+        )
+        rows = [[4, 5, 6, 7], [0, 3, 2, 1], [8, 9, 10, 11]]
+        for b in [0, 4]:
+            for i in range(4):
+                j = (i + 1) % 4
+                rows.append([b + i, b + j, b + 4 + j, b + 4 + i])
+        o = np.array([0, 0, 1] + [0] * 4 + [1] * 4)
+        n = np.array([1] + [-1] * 10)
+
+        def measure(r):
+            g = _geometry(p, r, o, n, np.ones(2, bool), 2)
+            weight = _quality(g, o, n, np.zeros((2, 3)), np.zeros((2, 3)), np.zeros(2))[0]
+            return weight[0], g[2], g[3]
+
+        a = measure(rows)
+        rows[2] = [8, 12, 13, 9, 10, 11]
+        rows[7] = [4, 5, 9, 13, 12, 8]
+        b = measure(rows)
+        np.testing.assert_allclose(a[1], b[1], atol=1.0e-13)
+        np.testing.assert_allclose(a[2], b[2], atol=1.0e-13)
+        self.assertGreater(a[0], 0.05)
+        self.assertLess(b[0], 0.05)
+
+    def test_coalescing_never_crosses_owner_or_patch(self):
+        p = np.array(
+            [
+                [0.0, 0.0, 0.0],
+                [1.0, 0.0, 0.0],
+                [1.0, 0.0, 1.0],
+                [0.0, 0.0, 1.0],
+                [0.04, 0.0, 0.0],
+                [0.0, 0.0, 0.04],
+            ]
+        )
+        a = (0, [0, 4, 5])
+        b = (1, [4, 1, 2, 3, 5])
+        c = {0: np.array([0.5, 0.1, 0.5])}
+        for keys, o in [({"a": [a], "b": [b]}, [0, 0]), ({"a": [a, b]}, [0, 1])]:
+            self.assertEqual(coalesce(keys, o, p, c, {0, 1}), 0)
+        both = {"flow": [a, b]}
+        self.assertEqual(coalesce(both, [0, 0], p, c, {0, 1}), 1)
+        self.assertEqual(set(both["flow"][0][1]), set(range(6)))
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -1,0 +1,40 @@
+{
+  "units": "mm",
+  "export": [
+    {
+      "format": "vtk",
+      "path": "mesh.vtk"
+    },
+    {
+      "format": "solver",
+      "path": "solver"
+    },
+    {
+      "format": "cgns",
+      "path": "mesh.cgns"
+    }
+  ],
+  "geometry": {
+    "path": "box.step"
+  },
+  "sizing": {
+    "global_size": 2,
+    "min_size": 0.4
+  },
+  "algorithm": "polyhedral",
+  "polyhedral": {
+    "enabled": true,
+    "strategy": "native"
+  },
+  "selections": [
+    {
+      "name": "walls",
+      "selector": {
+        "kind": "predicate",
+        "surface_type": "plane"
+      },
+      "patch_type": "wall",
+      "bc_type": "wall"
+    }
+  ]
+}

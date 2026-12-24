@@ -1,0 +1,224 @@
+#include <algorithm>
+#include <cmath>
+#include <cstdlib>
+#include <iostream>
+#include <string>
+#include <vector>
+
+#include "meshflow/checks.hpp"
+#include "meshflow/polyhedral.hpp"
+#include "meshflow/polymesh.hpp"
+
+namespace {
+
+int failures = 0;
+
+void expect(bool condition, const std::string& message) {
+  if (!condition) {
+    std::cerr << "FAIL: " << message << '\n';
+    ++failures;
+  }
+}
+
+template <typename Callable>
+void expect_throws(Callable&& callable, const std::string& needle, const std::string& label) {
+  try {
+    callable();
+    std::cerr << "FAIL: " << label << " (no exception)\n";
+    ++failures;
+  } catch (const std::exception& error) {
+    if (std::string(error.what()).find(needle) == std::string::npos) {
+      std::cerr << "FAIL: " << label << " (unexpected message: " << error.what() << ")\n";
+      ++failures;
+    }
+  }
+}
+
+meshflow::PolyMesh unit_cube(bool inverted) {
+  std::vector<meshflow::Vec3> points = {{0, 0, 0}, {1, 0, 0}, {1, 1, 0}, {0, 1, 0},
+                                        {0, 0, 1}, {1, 0, 1}, {1, 1, 1}, {0, 1, 1}};
+  std::vector<meshflow::Cell> cells;
+  meshflow::Cell cell;
+  cell.type = "hex";
+  cell.nodes = {0, 1, 2, 3, 4, 5, 6, 7};
+  cells.push_back(cell);
+
+  const std::vector<std::vector<int>> outward = {
+      {0, 3, 2, 1}, {4, 5, 6, 7}, {0, 1, 5, 4},
+      {1, 2, 6, 5}, {2, 3, 7, 6}, {3, 0, 4, 7},
+  };
+  meshflow::PolyMesh mesh;
+  mesh.points = points;
+  mesh.cells = cells;
+  for (std::size_t index = 0; index < outward.size(); ++index) {
+    meshflow::Face face;
+    face.nodes = inverted ? std::vector<int>(outward[index].rbegin(), outward[index].rend())
+                          : outward[index];
+    face.owner = 0;
+    mesh.faces.push_back(face);
+  }
+  mesh.cell_faces.push_back({0, 1, 2, 3, 4, 5});
+  mesh.patches.push_back({"walls", "wall", "wall", 0, 6});
+  return mesh;
+}
+
+void test_winding() {
+  using namespace meshflow;
+  // The vertex mean is outside this L-shaped shell. Both reentrant panels
+  // were reversed by a centre-based orientation heuristic.
+  std::vector<Vec3> p;
+  for (double z:{0.,1.}) for (auto xy:std::vector<Vec3>{{0,0,0},{4,0,0},{4,1,0},{1,1,0},{1,4,0},{0,4,0}})
+    p.push_back({xy.x+10000,xy.y+20000,z+50000});
+  Cell c{"polyhedron",{0,1,2,3,4,5,6,7,8,9,10,11},{{0,1,2,3,4,5},{6,7,8,9,10,11}}};
+  for (int i=0;i<6;++i) {
+    int j=(i+1)%6;
+    auto& loop=c.faces.emplace_back(std::vector<int>{i,j,j+6,i+6});
+    if (i%2) std::reverse(loop.begin(),loop.end());
+  }
+  const auto m=from_cells(p,{c});
+  const auto r=check_mesh(m);
+  expect(!r.topology.winding_conflict_cells && r.metrics.max_cell_openness<1e-12 &&
+         std::abs(r.metrics.total_volume-7)<1e-10,"concave shell: consistent winding and volume");
+  c.faces.pop_back();expect_throws([&]{from_cells(p,{c});},"open cell edge","open shell rejected");
+  auto cube=unit_cube(false);
+  auto& loop=cube.faces[0].nodes;
+  std::reverse(loop.begin(),loop.end());
+  const auto bad=check_mesh(cube);
+  expect(!bad.pass && bad.topology.winding_conflict_cells==1 && !bad.metrics.negative_volumes &&
+         bad.metrics.boundary_openness>0 && bad.metrics.max_cell_openness>0,"flip in plane through origin");
+  auto pair=from_cells({{0,0,0},{1,0,0},{0,1,0},{0,0,1},{0,0,-1}},
+                       {{"tet",{0,1,2,3},{}},{"tet",{0,2,1,4},{}}});
+  auto& shared=pair.faces.front().nodes;
+  std::reverse(shared.begin(),shared.end());build_cells(pair);
+  auto broken=check_mesh(pair);
+  expect(!broken.pass && broken.topology.winding_conflict_cells==2 && broken.topology.orientation_errors==1 &&
+         broken.metrics.max_non_orthogonality>90,"stored shared face left handed on both sides");
+  expect(!check_mesh({}).pass,"empty mesh is not a pass");
+}
+
+void test_volume_jump_repair() {
+  using namespace meshflow;
+  const auto dual=from_cells({{0,0,0},{1,0,0},{0,1,0},{1./3,1./3,1},{1./3,1./3,-.005}},
+                             {{"tet",{0,1,2,3},{}},{"tet",{0,2,1,4},{}}});
+  auto m=dual;
+  expect(repair_volume_jumps(m,5)==0 && m.cells.size()==2,"respect face budget");
+  m.transition_cells.insert(1);
+  expect(repair_volume_jumps(m,16)==0,"do not absorb a layer transition");
+  m=dual;
+  expect(repair_volume_jumps(m,16)==1,"repair 200:1 volume jump");
+  const auto report=check_mesh(m);
+  expect(report.pass && report.topology.cells==1 && report.topology.boundary_faces==6 &&
+         std::abs(report.metrics.total_volume-1.005/6)<1e-12,"conserve boundary and signed volume");
+  for (std::size_t i=0;i<m.faces.size() && i+1<dual.faces.size();++i)
+    expect(m.faces[i].nodes==dual.faces[i+1].nodes,"retain CAD loops and winding");
+  expect(repair_volume_jumps(m,16)==0,"no more jumps");
+}
+
+void test_clean_hex() {
+  const meshflow::CheckReport report = meshflow::check_mesh(unit_cube(false));
+  expect(report.pass, "clean hex: passes");
+  expect(report.status == "ok", "clean hex: status ok");
+  expect(report.topology.points == 8, "clean hex: point count");
+  expect(report.topology.cells == 1, "clean hex: cell count");
+  expect(report.topology.internal_faces == 0, "clean hex: no internal faces");
+  expect(report.topology.cell_types.at("hex") == 1, "clean hex: type hex");
+  expect(report.metrics.max_non_orthogonality < 1e-9, "clean hex: orthogonal");
+  expect(report.metrics.max_skewness < 1e-9, "clean hex: zero skewness");
+  expect(std::abs(report.metrics.min_cell_volume - 1.0) < 1e-12, "clean hex: unit volume");
+  expect(std::abs(report.metrics.min_scaled_jacobian - 1.0) < 1e-12, "clean hex: jacobian 1");
+  expect(report.metrics.boundary_openness < 1e-12, "clean hex: closed boundary");
+  expect(report.violations.empty(), "clean hex: no violations");
+  const std::string json = report.to_json();
+  expect(json.find("\"status\": \"ok\"") != std::string::npos, "clean hex: json status");
+}
+
+void test_inverted_cell_fails() {
+  const meshflow::CheckReport report = meshflow::check_mesh(unit_cube(true));
+  expect(!report.pass, "inverted: fails");
+  expect(report.status == "failed", "inverted: status failed");
+  expect(report.metrics.negative_volumes == 1, "inverted: negative volume counted");
+  bool found = false;
+  for (const meshflow::Violation& violation : report.violations) {
+    if (violation.check == "non_positive_volume") {
+      found = true;
+    }
+  }
+  expect(found, "inverted: non_positive_volume violation");
+}
+
+void test_wedge_sign() {
+  using namespace meshflow;
+  auto m=from_cells({{0,0,0},{1,0,0},{0,1,0},{0,0,1},{1,0,1},{0,1,1}},
+                    {{"prism",{0,1,2,3,4,5},{}}},{},{});
+  expect(check_mesh(m).metrics.min_scaled_jacobian>0,"positive reference wedge");
+  m.points[5].z=-0.1;
+  const auto bad=check_mesh(m);
+  bool found=false;
+  for (const auto& v:bad.violations) if(v.check=="non_positive_jacobian" && v.sample==std::vector<int>{0}) found=true;
+  expect(bad.metrics.min_cell_volume>0 && bad.metrics.min_scaled_jacobian<0 && !bad.pass && found,
+         "positive volume with a locally inverted generator");
+  // Both triangular caps have positive orientation; at 1/3 the wedge collapses.
+  m.points[4]={-2,0,1}; m.points[5]={0,-2,1};
+  expect(check_mesh(m).metrics.min_scaled_jacobian<=0,"singularity between caps");
+}
+
+void test_angle_limit() {
+  using namespace meshflow;
+  auto m = from_cells({{0,0,0},{1,0,0},{0,1,0},{5,0,1},{-5,0,-1}},
+                      {{"tet",{0,1,2,3},{}},{"tet",{0,2,1,4},{}}},{},{});
+  const auto q = check_mesh(m);
+  expect(q.pass && q.metrics.max_non_orthogonality > 78. && q.metrics.max_non_orthogonality < 79. &&
+         !q.metrics.non_orthogonality_faces_over_limit, "78.69 degrees: advisory only");
+  Criteria strict;
+  strict.non_orthogonal_fail = 70.;
+  expect(!check_mesh(m, strict).pass, "custom angle limit remains effective");
+  strict.non_orthogonal_fail = q.metrics.max_non_orthogonality;
+  expect(check_mesh(m, strict).pass, "angle equal to the limit is acceptable");
+  std::reverse(m.faces[0].nodes.begin(), m.faces[0].nodes.end());
+  const auto bad = check_mesh(m);
+  expect(!bad.pass && bad.metrics.non_orthogonality_faces_over_limit == 1 &&
+         bad.topology.orientation_errors == 1, "over 90 and wrong winding must fail");
+  // Move the second apex onto the wrong side to force exactly tangential
+  // centre separation. The angle alone must not reject the mesh, even
+  // though the singular face interpolation and inverted tet must fail.
+  std::reverse(m.faces[0].nodes.begin(), m.faces[0].nodes.end());
+  m.points[4].z = 1.;
+  const auto right = check_mesh(m);
+  expect(right.metrics.max_non_orthogonality == 90. && !right.metrics.non_orthogonality_faces_over_limit &&
+         right.topology.orientation_errors == 0, "90 degrees is not over the limit");
+  expect(!right.pass && std::any_of(right.violations.begin(), right.violations.end(), [](const auto& v) {
+    return v.check == "undefined_face_projection";
+  }), "singular interpolation is diagnosed independently");
+}
+
+void test_criteria_json() {
+  const meshflow::Criteria defaults = meshflow::load_criteria("{}");
+  expect(std::abs(defaults.non_orthogonal_fail - 90.0) < 1e-12, "criteria: default fail angle");
+
+  const meshflow::Criteria custom =
+      meshflow::load_criteria(R"json({"non_orthogonal_fail": 30.0, "worst_count": 2})json");
+  expect(std::abs(custom.non_orthogonal_fail - 30.0) < 1e-12, "criteria: override angle");
+  expect(custom.worst_count == 2, "criteria: override worst count");
+
+  expect_throws(
+      [] { meshflow::load_criteria(R"json({"unknown_key": 1})json"); }, "unknown criteria keys",
+      "criteria: unknown key");
+}
+
+}  // namespace
+
+int main() {
+  test_winding();
+  test_wedge_sign();
+  test_clean_hex();
+  test_volume_jump_repair();
+  test_inverted_cell_fails();
+  test_angle_limit();
+  test_criteria_json();
+  if (failures != 0) {
+    std::cerr << failures << " check(s) failed\n";
+    return EXIT_FAILURE;
+  }
+  std::cout << "checks passed\n";
+  return EXIT_SUCCESS;
+}

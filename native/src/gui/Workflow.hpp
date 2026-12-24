@@ -1,0 +1,111 @@
+#pragma once
+
+#include <QWidget>
+#include <array>
+#include "meshflow/geometry.hpp"
+#include "meshflow/size_hint.hpp"
+
+class QComboBox;
+class QCheckBox;
+class QDoubleSpinBox;
+class QFormLayout;
+class QLabel;
+class QLineEdit;
+class QListWidget;
+class QPushButton;
+class QSpinBox;
+class QStackedWidget;
+class QTableWidget;
+class QTreeWidget;
+class QTreeWidgetItem;
+
+class Workflow : public QWidget {
+  Q_OBJECT
+ public:
+  enum Step { Import, Local, Surface, Describe, Boundaries, Regions, Layers, Volume, Quality, Export, Count };
+  explicit Workflow(QWidget* parent = nullptr);
+  void imported(const meshflow::GeometryModel& model, const QString& sourceHash = {});
+  void surfaced(const meshflow::TessellatedGeometry& surface);
+  void loadedMesh(bool guided, long long cells, long long faces, long long polyhedra, long long prisms);
+  void checked(bool pass, double non_ortho, double skew, long long negative, bool warning);
+  void exported(const QString& path);
+  void picked(int group);
+  void fail(const QString& error);
+  void goTo(int step);
+  QString units() const;
+  bool guided() const { return !standalone_; }
+  int currentStep() const;
+
+ signals:
+  void importRequested(const QString& path);
+  void surfaceRequested(const QString& recipe);
+  void volumeRequested(const QString& recipe, const QString& output);
+  void qualityRequested();
+  void exportRequested(bool vtk);
+  void revertRequested(bool showSurface);
+  void faceSelected(int group);
+  void previewWalls(const std::vector<int>& groups);
+
+ private:
+  void advance(int next);
+  void refresh();
+  void execute();
+  void autoContinue();
+  void scheduleAuto();
+  void revert();
+  QString recipeText() const;
+  bool gmshDualLayers() const;
+  bool gmshHexMesh() const;
+  void updateFillUi();
+  void updateLayers();
+  void selectDensity(int mode);
+  void updateSizeSummary();
+  void updateFaceHint();
+  void initSizing(const meshflow::GeometryModel& model, const QString& sourceHash);
+  bool storeSizing();
+  meshflow::size_hint::Plan plan_;
+  QString sizing_key_;
+  int density_ = 1;
+  bool reused_ = false;
+  std::array<QPushButton*,3> presets_{};
+  QLabel *dimensions_{}, *size_summary_{}, *size_origin_{}, *range_note_{};
+  QPushButton *quick_{}, *toggle_faces_{}, *apply_face_{}, *clear_face_{};
+  QCheckBox *remember_{};
+  QWidget* face_tools_{};
+  void refreshWalls();
+  std::vector<int> layerFaces() const;
+  QComboBox *layers_{}, *grow_{}, *height_mode_{}, *collision_{};
+  QSpinBox *layer_count_{}, *min_layers_{};
+  QDoubleSpinBox* gap_factor_{};
+  QPushButton* more_layers_{};
+  QWidget *layer_details_{}, *stair_controls_{};
+  QCheckBox *terminate_{}, *honeycomb_{};
+  QDoubleSpinBox *height_{}, *ratio_{};
+  QListWidget* walls_{};
+  QWidget* layer_controls_{};
+  QLabel *layer_info_{}, *volume_layers_{}, *fill_note_{};
+  QFormLayout* volume_form_ = nullptr;
+  QTreeWidget* tasks_{};
+  QList<int> previous_split_;
+  std::array<QTreeWidgetItem*, Count> items_{};
+  QStackedWidget* panels_{};
+  QLabel *title_{}, *notice_{}, *description_{}, *region_{}, *quality_{}, *mesh_summary_{};
+  QPushButton *primary_{}, *edit_{}, *back_{}, *auto_{};
+  QLineEdit *path_{}, *output_{};
+  QComboBox *units_{}, *fill_{}, *engine_{}, *format_{};
+  QDoubleSpinBox *maximum_{}, *minimum_{}, *size_growth_{};
+  QCheckBox* grade_size_{};
+  QSpinBox* max_faces_{};
+  QTableWidget *sizing_{}, *boundaries_{};
+  int next_ = Import;
+  int reached_ = Import;
+  bool standalone_ = false;
+  bool auto_run_ = false;
+  bool closed_ = false;
+  bool passed_ = false;
+  meshflow::GeometryModel layer_model_;
+  meshflow::TessellatedGeometry layer_surface_;
+  bool curved_walls_=false;
+  int solids_ = 0;
+  QString input_, model_units_;
+};

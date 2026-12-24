@@ -1,0 +1,38 @@
+{
+  "schema_version": "1.0",
+  "units": "mm",
+  "geometry": {
+    "path": "../box.step",
+    "format": "step"
+  },
+  "algorithm": "cartesian",
+  "selections": [
+    {
+      "name": "walls",
+      "selector": {
+        "kind": "predicate"
+      },
+      "patch_type": "wall",
+      "bc_type": "wall"
+    }
+  ],
+  "sizing": {
+    "global_size": 5.0,
+    "min_size": 1.0
+  },
+  "polyhedral": {
+    "enabled": true,
+    "strategy": "agglomerate",
+    "max_faces": 16
+  },
+  "export": [
+    {
+      "format": "polymesh",
+      "path": "constant/polyMesh"
+    },
+    {
+      "format": "cgns",
+      "path": "mesh.cgns"
+    }
+  ]
+}

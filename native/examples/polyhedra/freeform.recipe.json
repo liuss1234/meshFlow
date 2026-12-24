@@ -1,0 +1,96 @@
+{
+  "units": "mm",
+  "export": [
+    {
+      "format": "vtk",
+      "path": "mesh.vtk"
+    },
+    {
+      "format": "solver",
+      "path": "solver"
+    },
+    {
+      "format": "cgns",
+      "path": "mesh.cgns"
+    }
+  ],
+  "geometry": {
+    "path": "freeform.step"
+  },
+  "sizing": {
+    "global_size": 0.235,
+    "min_size": 0.09
+  },
+  "algorithm": "polyhedral",
+  "polyhedral": {
+    "enabled": true,
+    "strategy": "native"
+  },
+  "selections": [
+    {
+      "name": "inlet",
+      "selector": {
+        "kind": "predicate",
+        "surface_type": "plane",
+        "centroid": [
+          2.8,
+          0,
+          0
+        ],
+        "centroid_tol": 0.00001
+      },
+      "patch_type": "patch",
+      "bc_type": "inflow"
+    },
+    {
+      "name": "outlet",
+      "selector": {
+        "kind": "predicate",
+        "surface_type": "plane",
+        "centroid": [
+          2.8,
+          10,
+          0
+        ],
+        "centroid_tol": 0.00001
+      },
+      "patch_type": "patch",
+      "bc_type": "outflow"
+    },
+    {
+      "name": "walls",
+      "selector": {
+        "kind": "predicate",
+        "surface_type": "bspline"
+      },
+      "patch_type": "wall",
+      "bc_type": "wall"
+    },
+    {
+      "name": "sides",
+      "selector": {
+        "kind": "predicate",
+        "surface_type": "plane",
+        "bbox": [
+          -0.1,
+          0.1,
+          -1.2,
+          5.7,
+          9.9,
+          1.2
+        ]
+      },
+      "patch_type": "wall",
+      "bc_type": "wall"
+    }
+  ],
+  "boundary_layer": {
+    "selection": "walls",
+    "first_layer_height": 0.085,
+    "layers": 6,
+    "growth_ratio": 1.17,
+    "collision_mode": "stair",
+    "min_layers": 2,
+    "gap_factor": 1.0
+  }
+}

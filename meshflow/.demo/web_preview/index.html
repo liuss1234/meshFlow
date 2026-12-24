@@ -1,0 +1,42 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>MeshFlow 案例预览</title>
+<style>
+  body { font-family: "Segoe UI", "Microsoft YaHei", sans-serif; margin: 32px; color: #1f2933; background: #f7f9fb; }
+  h1 { font-size: 22px; margin: 0 0 4px; }
+  .meta { color: #52606d; font-size: 13px; margin-bottom: 20px; }
+  .cards { display: flex; gap: 12px; margin-bottom: 22px; }
+  .card { background: #fff; border: 1px solid #d9e2ec; border-radius: 8px; padding: 12px 16px; min-width: 120px; }
+  .card b { display: block; font-size: 20px; margin-top: 4px; }
+  h2 { font-size: 16px; margin: 22px 0 8px; }
+  table { border-collapse: collapse; background: #fff; width: 100%; max-width: 980px; }
+  th, td { border: 1px solid #d9e2ec; padding: 8px 10px; font-size: 13px; text-align: left; }
+  th { background: #eef2f7; }
+  .ok { color: #0b7a3b; font-weight: 600; }
+  .note { margin-top: 18px; color: #52606d; font-size: 12px; }
+</style>
+</head>
+<body>
+  <h1>MeshFlow 案例预览</h1>
+  <div class="meta">案例目录：c:\Users\25832\Desktop\gmesh2\gmesh2\meshflow\.demo\fan_case · job=20261217-174946-fe70c968 · units=m</div>
+  <div class="cards">
+    <div class="card">区域<b>2</b></div>
+    <div class="card">单元总数<b>27371</b></div>
+    <div class="card">面总数<b>60123</b></div>
+    <div class="card">质量结论<b class="ok">通过</b></div>
+  </div>
+  <h2>区域网格</h2>
+  <table>
+    <thead><tr><th>区域</th><th>单元</th><th>面</th><th>点</th><th>最小体积</th><th>最大非正交(°)</th><th>最大偏斜</th><th>质量</th></tr></thead>
+    <tbody><tr><td>rotor</td><td>24076</td><td>52656</td><td>6773</td><td>1.545e-06</td><td>69.77</td><td>0.947</td><td>通过</td></tr><tr><td>stator</td><td>3295</td><td>7467</td><td>998</td><td>2.565e-05</td><td>66.55</td><td>1.080</td><td>通过</td></tr></tbody>
+  </table>
+  <h2>交界面</h2>
+  <table>
+    <thead><tr><th>名称</th><th>运动</th><th>共形</th><th>覆盖度</th><th>最大间隙</th><th>尺度比</th></tr></thead>
+    <tbody><tr><td>fan_interface</td><td>mrf</td><td>nonconformal</td><td>100.00%</td><td>0.01041</td><td>1.12</td></tr></tbody>
+  </table>
+  <div class="note">只读预览页，由 manifest.json / quality.json / interfaces.json 渲染；插值权重仍由求解器负责。</div>
+</body>
+</html>

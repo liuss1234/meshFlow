@@ -1,0 +1,4 @@
+# CPython 3.14 + Windows x86-64. Distribution hashes from the original install receipt.
+netgen-mesher==6.2.2608 --hash=sha256:77c21381e4f1f7050a393e12c317d117e14d11c8ee747c1e381fd41351419428
+netgen-occt==7.8.1 --hash=sha256:f701705183832cf2497c6c9339886d95dede7be63187f06be89fa146f6463d09
+numpy==2.5.5 --hash=sha256:20145b11776d2f7570cd61351b156a51d3a341822282095baa819d87272bc710

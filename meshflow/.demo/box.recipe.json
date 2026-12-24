@@ -1,0 +1,49 @@
+{
+  "schema_version": "1.0",
+  "units": "mm",
+  "geometry": {
+    "path": "box.step",
+    "format": "step"
+  },
+  "algorithm": "netgen",
+  "selections": [
+    {
+      "name": "all_walls",
+      "selector": {
+        "kind": "predicate",
+        "surface_type": "Plane"
+      },
+      "patch_type": "wall",
+      "bc_type": "wall"
+    }
+  ],
+  "sizing": {
+    "global_size": 2.0,
+    "min_size": 0.4
+  },
+  "boundary_layer": {
+    "selection": "all_walls",
+    "first_layer_height": 0.1,
+    "layers": 4,
+    "growth_ratio": 1.2
+  },
+  "polyhedral": {
+    "enabled": false,
+    "strategy": "none",
+    "max_faces": 8
+  },
+  "export": [
+    {
+      "format": "polymesh",
+      "path": "constant/polyMesh"
+    },
+    {
+      "format": "cgns",
+      "path": "mesh.cgns"
+    },
+    {
+      "format": "cgns_compat",
+      "path": "mesh_compat.cgns"
+    }
+  ]
+}

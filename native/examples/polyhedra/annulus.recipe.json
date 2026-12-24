@@ -1,0 +1,77 @@
+{
+  "units": "mm",
+  "export": [
+    {
+      "format": "vtk",
+      "path": "mesh.vtk"
+    },
+    {
+      "format": "solver",
+      "path": "solver"
+    },
+    {
+      "format": "cgns",
+      "path": "mesh.cgns"
+    }
+  ],
+  "geometry": {
+    "path": "annulus.step"
+  },
+  "sizing": {
+    "global_size": 0.72,
+    "min_size": 0.15
+  },
+  "algorithm": "polyhedral",
+  "polyhedral": {
+    "enabled": true,
+    "strategy": "native"
+  },
+  "selections": [
+    {
+      "name": "inlet",
+      "selector": {
+        "kind": "predicate",
+        "surface_type": "plane",
+        "centroid": [
+          0,
+          0,
+          0
+        ],
+        "centroid_tol": 0.00001
+      },
+      "patch_type": "patch",
+      "bc_type": "inflow"
+    },
+    {
+      "name": "outlet",
+      "selector": {
+        "kind": "predicate",
+        "surface_type": "plane",
+        "centroid": [
+          12,
+          0,
+          0
+        ],
+        "centroid_tol": 0.00001
+      },
+      "patch_type": "patch",
+      "bc_type": "outflow"
+    },
+    {
+      "name": "walls",
+      "selector": {
+        "kind": "predicate",
+        "surface_type": "cylinder"
+      },
+      "patch_type": "wall",
+      "bc_type": "wall"
+    }
+  ],
+  "boundary_layer": {
+    "selection": "walls",
+    "first_layer_height": 0.08,
+    "layers": 5,
+    "growth_ratio": 1.2,
+    "collision_mode": "strict"
+  }
+}

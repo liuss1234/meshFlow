@@ -1,0 +1,125 @@
+{
+  "schema_version": "1.0",
+  "units": "m",
+  "regions": [
+    {
+      "name": "left",
+      "geometry": {
+        "path": "twincube/left.brep",
+        "format": "brep"
+      },
+      "algorithm": "cartesian",
+      "selections": [
+        {
+          "name": "left_walls",
+          "selector": {
+            "kind": "predicate"
+          },
+          "patch_type": "wall",
+          "bc_type": "wall"
+        },
+        {
+          "name": "left_interface",
+          "selector": {
+            "kind": "predicate",
+            "centroid": [
+              1.0,
+              0.5,
+              0.5
+            ]
+          },
+          "patch_type": "patch",
+          "bc_type": "interface"
+        }
+      ],
+      "sizing": {
+        "global_size": 0.5,
+        "min_size": 0.1
+      },
+      "polyhedral": {
+        "enabled": false,
+        "strategy": "none",
+        "max_faces": 8
+      }
+    },
+    {
+      "name": "right",
+      "geometry": {
+        "path": "twincube/right.brep",
+        "format": "brep"
+      },
+      "algorithm": "cartesian",
+      "selections": [
+        {
+          "name": "right_walls",
+          "selector": {
+            "kind": "predicate"
+          },
+          "patch_type": "wall",
+          "bc_type": "wall"
+        },
+        {
+          "name": "right_interface",
+          "selector": {
+            "kind": "predicate",
+            "centroid": [
+              1.0,
+              0.5,
+              0.5
+            ]
+          },
+          "patch_type": "patch",
+          "bc_type": "interface"
+        }
+      ],
+      "sizing": {
+        "global_size": 0.25,
+        "min_size": 0.05
+      },
+      "polyhedral": {
+        "enabled": false,
+        "strategy": "none",
+        "max_faces": 8
+      }
+    }
+  ],
+  "interfaces": [
+    {
+      "name": "rotor_stator",
+      "side_a": {
+        "region": "left",
+        "selection": "left_interface"
+      },
+      "side_b": {
+        "region": "right",
+        "selection": "right_interface"
+      },
+      "motion": "mrf",
+      "conformity": "auto",
+      "axis": [
+        1.0,
+        0.0,
+        0.0
+      ],
+      "origin": [
+        1.0,
+        0.5,
+        0.5
+      ],
+      "angular_velocity": 10.0
+    }
+  ],
+  "export": [
+    {
+      "format": "solver",
+      "path": "solver"
+    },
+    {
+      "format": "cgns",
+      "path": "mesh.cgns"
+    }
+  ],
+  "gui": {
+    "output_dir": "C:\\Users\\25832\\Desktop\\gmesh2\\gmesh2\\meshflow\\case"
+  }
+}

@@ -1,0 +1,181 @@
+#include <QApplication>
+#include <QMouseEvent>
+#include <QPoint>
+
+#include <cstdlib>
+#include <iostream>
+
+#include "Viewport.hpp"
+
+namespace {
+
+int failures = 0;
+
+void expect(bool condition, const char* message) {
+  if (!condition) {
+    std::cerr << "FAIL: " << message << '\n';
+    ++failures;
+  }
+}
+
+ViewportContent cube_content() {
+  ViewportContent content;
+  content.points = {{0, 0, 0}, {1, 0, 0}, {1, 1, 0}, {0, 1, 0},
+                    {0, 0, 1}, {1, 0, 1}, {1, 1, 1}, {0, 1, 1}};
+  content.groups = {"face_a", "face_b"};
+
+  const int faces[6][4] = {
+      {0, 3, 2, 1}, {4, 5, 6, 7}, {0, 1, 5, 4},
+      {1, 2, 6, 5}, {2, 3, 7, 6}, {3, 0, 4, 7}};
+  for (int face = 0; face < 6; ++face) {
+    const int group = face < 3 ? 0 : 1;
+    for (int index = 1; index + 1 < 4; ++index) {
+      ViewportContent::Triangle triangle;
+      triangle.nodes[0] = faces[face][0];
+      triangle.nodes[1] = faces[face][index];
+      triangle.nodes[2] = faces[face][index + 1];
+      triangle.group = group;
+      triangle.entity = face;
+      content.triangles.push_back(triangle);
+    }
+  }
+  return content;
+}
+
+}  // namespace
+
+int main(int argc, char** argv) {
+  QApplication application(argc, argv);
+
+  Viewport viewport;
+  viewport.resize(800, 600);
+  viewport.setContent(cube_content());
+
+  int group = -1;
+  int entity = -1;
+  // fitView 后立方体中心投影在视口中心；中心点应命中某个面。
+  const bool hit = viewport.pickAtPoint(QPoint(400, 300), &group, &entity);
+  expect(hit, "center ray hits the cube");
+  expect(group == 0 || group == 1, "hit group is valid");
+  expect(0 <= entity && entity < 6, "hit entity is one of six faces");
+
+  viewport.setHiddenGroups({0});
+  viewport.setViewPreset(Viewport::ViewPreset::Right);
+  viewport.fitView();
+  expect(viewport.pickAtPoint(QPoint(400,300),&group,&entity) && group==1 && entity==3,
+         "isolating later patches retains the original face id");
+  viewport.setHiddenGroups({0, 1});
+  int hidden_group = -1;
+  int hidden_entity = -1;
+  expect(!viewport.pickAtPoint(QPoint(400, 300), &hidden_group, &hidden_entity),
+         "hidden groups are excluded from picking");
+
+  viewport.showAllGroups();
+  expect(viewport.pickAtPoint(QPoint(400, 300), &group, &entity),
+         "show all restores picking");
+
+  int missed_group = 99;
+  int missed_entity = 99;
+  // 左上角在当前轨道视角下大概率落在背景；即便命中也必须返回合法 id。
+  viewport.pickAtPoint(QPoint(2, 2), &missed_group, &missed_entity);
+  if (missed_group != 99) {
+    expect(missed_group == 0 || missed_group == 1, "corner hit group valid");
+  }
+
+  // 前视图中心命中 y=0 的前表面（entity 2）；模型跟随鼠标向下转时，
+  // 相机抬高到上方，中心射线改命中 z=1 的顶面（entity 1）。
+  viewport.showAllGroups();
+  viewport.setViewPreset(Viewport::ViewPreset::Front);
+  viewport.fitView();
+  expect(viewport.pickAtPoint(QPoint(400, 300), &group, &entity) && entity == 2,
+         "front view center hits front face");
+  const QPointF press_position(400, 300);
+  const QPointF move_position(400, 520);
+  QMouseEvent press_event(QEvent::MouseButtonPress, press_position, press_position,
+                          Qt::LeftButton, Qt::LeftButton, Qt::NoModifier);
+  QApplication::sendEvent(&viewport, &press_event);
+  QMouseEvent move_event(QEvent::MouseMove, move_position, move_position,
+                         Qt::NoButton, Qt::LeftButton, Qt::NoModifier);
+  QApplication::sendEvent(&viewport, &move_event);
+  QMouseEvent release_event(QEvent::MouseButtonRelease, move_position, move_position,
+                            Qt::LeftButton, Qt::NoButton, Qt::NoModifier);
+  QApplication::sendEvent(&viewport, &release_event);
+  expect(viewport.pickAtPoint(QPoint(400, 300), &group, &entity) && entity == 1,
+         "dragging down rotates model down and shows top face");
+
+  // 模型跟随鼠标向右转：前视图向右拖动后相机绕到左侧，中心射线命中左面 entity 5。
+  viewport.setViewPreset(Viewport::ViewPreset::Front);
+  viewport.fitView();
+  const QPointF right_press(400, 300);
+  const QPointF right_move(550, 300);
+  QMouseEvent right_press_event(QEvent::MouseButtonPress, right_press, right_press,
+                                Qt::LeftButton, Qt::LeftButton, Qt::NoModifier);
+  QApplication::sendEvent(&viewport, &right_press_event);
+  QMouseEvent right_move_event(QEvent::MouseMove, right_move, right_move,
+                               Qt::NoButton, Qt::LeftButton, Qt::NoModifier);
+  QApplication::sendEvent(&viewport, &right_move_event);
+  QMouseEvent right_release_event(QEvent::MouseButtonRelease, right_move, right_move,
+                                  Qt::LeftButton, Qt::NoButton, Qt::NoModifier);
+  QApplication::sendEvent(&viewport, &right_release_event);
+  expect(viewport.pickAtPoint(QPoint(400, 300), &group, &entity) && entity == 5,
+         "dragging right rotates model right and shows left face");
+
+  // 右键拖动平移只做屏幕平面平移，不能改变相机朝向。
+  viewport.setViewPreset(Viewport::ViewPreset::Front);
+  viewport.fitView();
+  expect(viewport.pickAtPoint(QPoint(400, 300), &group, &entity) && entity == 2,
+         "pan setup hits front face");
+  const QPointF pan_press(400, 300);
+  const QPointF pan_move(550, 300);
+  QMouseEvent pan_press_event(QEvent::MouseButtonPress, pan_press, pan_press,
+                              Qt::RightButton, Qt::RightButton, Qt::NoModifier);
+  QApplication::sendEvent(&viewport, &pan_press_event);
+  QMouseEvent pan_move_event(QEvent::MouseMove, pan_move, pan_move,
+                             Qt::NoButton, Qt::RightButton, Qt::NoModifier);
+  QApplication::sendEvent(&viewport, &pan_move_event);
+  QMouseEvent pan_release_event(QEvent::MouseButtonRelease, pan_move, pan_move,
+                                Qt::RightButton, Qt::NoButton, Qt::NoModifier);
+  QApplication::sendEvent(&viewport, &pan_release_event);
+  expect(!viewport.pickAtPoint(QPoint(400, 300), &group, &entity),
+         "panning translates the cube away from the viewport center");
+  expect(viewport.pickAtPoint(QPoint(550, 300), &group, &entity) && entity == 2,
+         "panning translates cube 1:1 with mouse and preserves front-face orientation");
+
+  // 放大时裁剪面必须覆盖整个场景，前方网格不能被近裁剪面隐藏。
+  viewport.setViewPreset(Viewport::ViewPreset::Front);
+  viewport.fitView();
+  expect(viewport.pickAtPoint(QPoint(400, 300), &group, &entity) && entity == 2,
+         "zoom setup hits front face");
+  const QPointF zoom_pos(400, 300);
+  QWheelEvent zoom_event(zoom_pos, zoom_pos, QPoint(0, 0), QPoint(0, 120 * 120),
+                         Qt::NoButton, Qt::NoModifier, Qt::NoScrollPhase, false);
+  QApplication::sendEvent(&viewport, &zoom_event);
+  expect(viewport.pickAtPoint(QPoint(400, 300), &group, &entity) && entity == 2,
+         "zooming in keeps front geometry unclipped");
+
+  // 滚轮缩放以鼠标位置为中心：在左边缘处放大后，左边缘应保持在鼠标像素位置。
+  viewport.setViewPreset(Viewport::ViewPreset::Front);
+  viewport.fitView();
+  int left = 400;
+  while (left > 0 && viewport.pickAtPoint(QPoint(left - 1, 300), &group, &entity) &&
+         entity == 2) {
+    --left;
+  }
+  expect(viewport.pickAtPoint(QPoint(left, 300), &group, &entity) && entity == 2,
+         "zoom anchor setup hits left edge");
+  const QPointF anchor_pos(left, 300);
+  QWheelEvent centered_zoom(anchor_pos, anchor_pos, QPoint(0, 0), QPoint(0, 120 * 2),
+                            Qt::NoButton, Qt::NoModifier, Qt::NoScrollPhase, false);
+  QApplication::sendEvent(&viewport, &centered_zoom);
+  expect(!viewport.pickAtPoint(QPoint(left - 1, 300), &group, &entity),
+         "mouse-centered zoom keeps left edge fixed outside cursor");
+  expect(viewport.pickAtPoint(QPoint(left + 3, 300), &group, &entity) && entity == 2,
+         "mouse-centered zoom expands geometry around cursor");
+
+  if (failures != 0) {
+    std::cerr << failures << " GUI pick check(s) failed\n";
+    return EXIT_FAILURE;
+  }
+  std::cout << "gui pick checks passed\n";
+  return EXIT_SUCCESS;
+}

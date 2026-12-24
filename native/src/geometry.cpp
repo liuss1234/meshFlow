@@ -1,0 +1,641 @@
+#include "meshflow/paths.hpp"
+#include "meshflow/geometry.hpp"
+
+#include <algorithm>
+#include <cctype>
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <fstream>
+#include <map>
+#include <sstream>
+#include <stdexcept>
+
+#include <BRepAdaptor_Surface.hxx>
+#include <BRepBuilderAPI_MakeSolid.hxx>
+#include <BRepCheck_Analyzer.hxx>
+#include <BRepLib.hxx>
+#include <GeomConvert_ApproxSurface.hxx>
+#include <Geom_RectangularTrimmedSurface.hxx>
+#include <Geom_BSplineSurface.hxx>
+#include <Geom2d_Curve.hxx>
+#include <TopoDS_Edge.hxx>
+#include <TopoDS_Shell.hxx>
+#include <TopoDS_Solid.hxx>
+#include <set>
+#include <BRepBndLib.hxx>
+#include <BRepGProp.hxx>
+#include <BRepMesh_IncrementalMesh.hxx>
+#include <BRepTools.hxx>
+#include <BRep_Builder.hxx>
+#include <BRep_Tool.hxx>
+#include <Bnd_Box.hxx>
+#include <GProp_GProps.hxx>
+#include <IFSelect_ReturnStatus.hxx>
+#include <Poly_Triangulation.hxx>
+#include <STEPCAFControl_Reader.hxx>
+#include <TCollection_AsciiString.hxx>
+#include <TDataStd_Name.hxx>
+#include <TDF_LabelSequence.hxx>
+#include <TDocStd_Document.hxx>
+#include <TopAbs_ShapeEnum.hxx>
+#include <TopExp_Explorer.hxx>
+#include <TopLoc_Location.hxx>
+#include <TopoDS.hxx>
+#include <TopoDS_Compound.hxx>
+#include <TopoDS_Face.hxx>
+#include <TopoDS_Shape.hxx>
+#include <XCAFDoc_DocumentTool.hxx>
+#include <XCAFDoc_ShapeTool.hxx>
+
+namespace meshflow {
+
+class GeometryShape {
+ public:
+  GeometryShape() = default;
+  explicit GeometryShape(const TopoDS_Shape& shape) : shape_(shape) {}
+
+  const TopoDS_Shape& shape() const { return shape_; }
+
+ private:
+  TopoDS_Shape shape_;
+};
+
+namespace {
+
+// ---- SHA1（与 Python hashlib.sha1(...).hexdigest()[:16] 对齐） ----
+
+std::uint32_t rotate_left(std::uint32_t value, int bits) {
+  return (value << bits) | (value >> (32 - bits));
+}
+
+std::string sha1_hex(const std::string& text) {
+  std::vector<std::uint32_t> words;
+  std::uint64_t bit_length = static_cast<std::uint64_t>(text.size()) * 8U;
+  std::string padded = text;
+  padded.push_back(static_cast<char>(0x80));
+  while (padded.size() % 64 != 56) {
+    padded.push_back('\0');
+  }
+  for (int shift = 56; shift >= 0; shift -= 8) {
+    padded.push_back(static_cast<char>((bit_length >> shift) & 0xFFU));
+  }
+
+  std::uint32_t h0 = 0x67452301U;
+  std::uint32_t h1 = 0xEFCDAB89U;
+  std::uint32_t h2 = 0x98BADCFEU;
+  std::uint32_t h3 = 0x10325476U;
+  std::uint32_t h4 = 0xC3D2E1F0U;
+
+  for (std::size_t chunk = 0; chunk < padded.size(); chunk += 64) {
+    std::uint32_t w[80] = {};
+    for (int index = 0; index < 16; ++index) {
+      const auto* bytes = reinterpret_cast<const unsigned char*>(padded.data() + chunk +
+                                                                  index * 4);
+      w[index] = (static_cast<std::uint32_t>(bytes[0]) << 24) |
+                 (static_cast<std::uint32_t>(bytes[1]) << 16) |
+                 (static_cast<std::uint32_t>(bytes[2]) << 8) |
+                 static_cast<std::uint32_t>(bytes[3]);
+    }
+    for (int index = 16; index < 80; ++index) {
+      w[index] = rotate_left(w[index - 3] ^ w[index - 8] ^ w[index - 14] ^ w[index - 16], 1);
+    }
+
+    std::uint32_t a = h0;
+    std::uint32_t b = h1;
+    std::uint32_t c = h2;
+    std::uint32_t d = h3;
+    std::uint32_t e = h4;
+    for (int index = 0; index < 80; ++index) {
+      std::uint32_t f = 0;
+      std::uint32_t k = 0;
+      if (index < 20) {
+        f = (b & c) | ((~b) & d);
+        k = 0x5A827999U;
+      } else if (index < 40) {
+        f = b ^ c ^ d;
+        k = 0x6ED9EBA1U;
+      } else if (index < 60) {
+        f = (b & c) | (b & d) | (c & d);
+        k = 0x8F1BBCDCU;
+      } else {
+        f = b ^ c ^ d;
+        k = 0xCA62C1D6U;
+      }
+      const std::uint32_t temp = rotate_left(a, 5) + f + e + k + w[index];
+      e = d;
+      d = c;
+      c = rotate_left(b, 30);
+      b = a;
+      a = temp;
+    }
+    h0 += a;
+    h1 += b;
+    h2 += c;
+    h3 += d;
+    h4 += e;
+  }
+
+  char buffer[41];
+  std::snprintf(buffer, sizeof(buffer), "%08x%08x%08x%08x%08x", h0, h1, h2, h3, h4);
+  return std::string(buffer, 16);  // 与 Python [:16] 一致
+}
+
+std::string format_general(double value) {
+  char buffer[64];
+  std::snprintf(buffer, sizeof(buffer), "%.9g", value);
+  return buffer;
+}
+
+std::string format_fixed(double value) {
+  char buffer[64];
+  std::snprintf(buffer, sizeof(buffer), "%.6f", value);
+  return buffer;
+}
+
+std::string face_digest(const std::string& surface_type, double area, const Vec3& centroid,
+                        const std::array<double, 6>& bbox) {
+  std::ostringstream payload;
+  payload << surface_type << '|' << format_general(area) << '|' << format_fixed(centroid.x) << ','
+          << format_fixed(centroid.y) << ',' << format_fixed(centroid.z) << '|'
+          << format_fixed(bbox[0]) << ',' << format_fixed(bbox[1]) << ',' << format_fixed(bbox[2])
+          << ',' << format_fixed(bbox[3]) << ',' << format_fixed(bbox[4]) << ','
+          << format_fixed(bbox[5]);
+  return sha1_hex(payload.str());
+}
+
+std::string lower(std::string value) {
+  std::transform(value.begin(), value.end(), value.begin(),
+                 [](unsigned char character) { return static_cast<char>(std::tolower(character)); });
+  return value;
+}
+
+std::string upper(std::string value) {
+  std::transform(value.begin(), value.end(), value.begin(),
+                 [](unsigned char character) { return static_cast<char>(std::toupper(character)); });
+  return value;
+}
+
+std::string surface_type_name(GeomAbs_SurfaceType type) {
+  switch (type) {
+    case GeomAbs_Plane:
+      return "plane";
+    case GeomAbs_Cylinder:
+      return "cylinder";
+    case GeomAbs_Cone:
+      return "cone";
+    case GeomAbs_Sphere:
+      return "sphere";
+    case GeomAbs_Torus:
+      return "torus";
+    case GeomAbs_BezierSurface:
+      return "bezier";
+    case GeomAbs_BSplineSurface:
+      return "bspline";
+    case GeomAbs_SurfaceOfRevolution:
+      return "revolution";
+    case GeomAbs_SurfaceOfExtrusion:
+      return "extrusion";
+    case GeomAbs_OffsetSurface:
+      return "offset";
+    case GeomAbs_OtherSurface:
+    default:
+      return "other";
+  }
+}
+
+double unit_to_meter(const std::string& units) {
+  const std::string key = lower(units);
+  if (key == "mm") {
+    return 0.001;
+  }
+  if (key == "cm") {
+    return 0.01;
+  }
+  if (key == "m") {
+    return 1.0;
+  }
+  if (key == "in") {
+    return 0.0254;
+  }
+  throw std::invalid_argument("unsupported units '" + units + "'");
+}
+
+struct NamedFace {
+  TopoDS_Face face;
+  std::string name;
+};
+
+void collect_face_labels(const Handle(XCAFDoc_ShapeTool)& tool, const TDF_Label& label,
+                         std::vector<NamedFace>& named) {
+  TDF_LabelSequence components;
+  tool->GetComponents(label, components);
+  if (components.Length() > 0) {
+    for (Standard_Integer index = 1; index <= components.Length(); ++index) {
+      TDF_Label component = components.Value(index);
+      if (tool->IsReference(component)) {
+        TDF_Label referred;
+        tool->GetReferredShape(component, referred);
+        collect_face_labels(tool, referred, named);
+      } else {
+        collect_face_labels(tool, component, named);
+      }
+    }
+    return;
+  }
+
+  const TopoDS_Shape shape = tool->GetShape(label);
+  if (shape.IsNull()) {
+    return;
+  }
+  if (shape.ShapeType() == TopAbs_FACE) {
+    std::string name;
+    Handle(TDataStd_Name) attribute;
+    if (label.FindAttribute(TDataStd_Name::GetID(), attribute)) {
+      name = TCollection_AsciiString(attribute->Get()).ToCString();
+    }
+    if (!name.empty()) {
+      named.push_back({TopoDS::Face(shape), name});
+    }
+    return;
+  }
+  TDF_LabelSequence sub_shapes;
+  tool->GetSubShapes(label, sub_shapes);
+  for (Standard_Integer index = 1; index <= sub_shapes.Length(); ++index) {
+    collect_face_labels(tool, sub_shapes.Value(index), named);
+  }
+}
+
+TopoDS_Shape read_step(const std::filesystem::path& path, std::map<int, std::string>& labels) {
+  Handle(TDocStd_Document) document = new TDocStd_Document("meshflow");
+  STEPCAFControl_Reader reader;
+  reader.SetNameMode(true);
+  reader.SetColorMode(false);
+  reader.SetLayerMode(false);
+  std::ifstream input(path,std::ios::binary);
+  if (!input || reader.ReadStream(utf8(path).c_str(),input) != IFSelect_RetDone) {
+    throw std::runtime_error("cannot read STEP geometry: " + utf8(path));
+  }
+  if (!reader.Transfer(document)) {
+    throw std::runtime_error("cannot transfer STEP geometry: " + utf8(path));
+  }
+  Handle(XCAFDoc_ShapeTool) tool = XCAFDoc_DocumentTool::ShapeTool(document->Main());
+  TDF_LabelSequence roots;
+  tool->GetFreeShapes(roots);
+
+  BRep_Builder builder;
+  TopoDS_Compound compound;
+  builder.MakeCompound(compound);
+  std::vector<NamedFace> named;
+  for (Standard_Integer index = 1; index <= roots.Length(); ++index) {
+    const TopoDS_Shape root = tool->GetShape(roots.Value(index));
+    if (!root.IsNull()) {
+      builder.Add(compound, root);
+    }
+    collect_face_labels(tool, roots.Value(index), named);
+  }
+
+  int face_id = 1;
+  for (TopExp_Explorer explorer(compound, TopAbs_FACE); explorer.More(); explorer.Next(), ++face_id) {
+    const TopoDS_Face face = TopoDS::Face(explorer.Current());
+    for (const NamedFace& item : named) {
+      if (item.face.IsSame(face)) {
+        labels[face_id] = item.name;
+        break;
+      }
+    }
+  }
+  return compound;
+}
+
+TopoDS_Shape read_brep(const std::filesystem::path& path) {
+  TopoDS_Shape shape;
+  BRep_Builder builder;
+  std::ifstream input(path,std::ios::binary);
+  if (input) BRepTools::Read(shape,input,builder);
+  if (shape.IsNull()) {
+    throw std::runtime_error("cannot read BREP geometry: " + utf8(path));
+  }
+  return shape;
+}
+
+std::array<double, 6> shape_bbox(const TopoDS_Shape& shape) {
+  Bnd_Box box;
+  // AddOptimal 不放大包围盒，避免形状公差把边界坐标推成 -1e-7。
+  BRepBndLib::AddOptimal(shape, box, false, false);
+  std::array<double, 6> bounds{};
+  if (box.IsVoid()) {
+    return bounds;
+  }
+  box.Get(bounds[0], bounds[1], bounds[2], bounds[3], bounds[4], bounds[5]);
+  return bounds;
+}
+
+// Promote only a complete collection of verified, closed surface shells. Do not
+// guess cavity semantics or discard stray faces in a mixed STEP assembly.
+int promote_closed_shells(TopoDS_Shape& shape) {
+  if (TopExp_Explorer(shape,TopAbs_SOLID).More() ||
+      TopExp_Explorer(shape,TopAbs_FACE,TopAbs_SHELL).More()) return 0;
+  BRep_Builder builder;
+  TopoDS_Compound compound;
+  builder.MakeCompound(compound);
+  std::vector<std::array<double,6>> boxes;
+  for (TopExp_Explorer it(shape,TopAbs_SHELL);it.More();it.Next()) {
+    const auto sh=TopoDS::Shell(it.Current());
+    if (!BRep_Tool::IsClosed(sh) || !BRepCheck_Analyzer(sh).IsValid()) return 0;
+    BRepBuilderAPI_MakeSolid make(sh);
+    if (!make.IsDone()) return 0;
+    auto solid=make.Solid();
+    if (!BRepLib::OrientClosedSolid(solid) || !BRepCheck_Analyzer(solid).IsValid()) return 0;
+    GProp_GProps props;
+    BRepGProp::VolumeProperties(solid,props);
+    if (!(props.Mass()>0) || !std::isfinite(props.Mass())) return 0;
+    const auto box=shape_bbox(solid);
+    auto contains=[](const auto& a,const auto& b) {
+      for (int k=0;k<3;++k) if (a[k]>b[k]+1e-7 || a[k+3]<b[k+3]-1e-7) return false;
+      return true;
+    };
+    for (const auto& prior:boxes) if (contains(prior,box) || contains(box,prior)) return 0;
+    boxes.push_back(box);
+    builder.Add(compound,solid);
+  }
+  if (!boxes.empty()) shape=compound;
+  return static_cast<int>(boxes.size());
+}
+
+// Replace only explicitly requested, trimmed, non-seam supports. Wires, 3D
+// edges and p-curves stay in the original parameter domain. The input shape
+// is private to this import and is discarded on any failed postcondition.
+double bound_periodic_supports(TopoDS_Shape& shape,const std::vector<int>& ids) {
+  if (ids.empty()) return 0;
+  std::set<int> pending(ids.begin(),ids.end());
+  if (pending.size()!=ids.size() || *pending.begin()<=0) throw std::invalid_argument("invalid bounded_faces");
+  GProp_GProps before, after;
+  BRepGProp::VolumeProperties(shape,before);
+  BRep_Builder builder;
+  double maximum=0;
+  int id=0;
+  constexpr double tol=1e-8;
+  for (TopExp_Explorer it(shape,TopAbs_FACE);it.More();it.Next()) {
+    if (!pending.erase(++id)) continue;
+    auto f=TopoDS::Face(it.Current());
+    const auto type=BRepAdaptor_Surface(f).GetType();
+    if (type!=GeomAbs_Cylinder && type!=GeomAbs_Torus)
+      throw std::invalid_argument("bounded_faces requires a cylinder or torus: "+std::to_string(id));
+    TopLoc_Location loc;
+    auto source=BRep_Tool::Surface(f,loc);
+    double u,v,r,t; BRepTools::UVBounds(f,u,r,v,t);
+    if (!(r>u && t>v) || (source->IsUPeriodic() && r-u+.2>=source->UPeriod()) ||
+        (source->IsVPeriodic() && t-v+.2>=source->VPeriod()))
+      throw std::invalid_argument("cannot localize full periodic face "+std::to_string(id));
+    Handle(Geom_Surface) patch=new Geom_RectangularTrimmedSurface(source,u-.1,r+.1,v-.1,t+.1);
+    GeomConvert_ApproxSurface approx(patch,tol,GeomAbs_C2,GeomAbs_C2,12,12,64,1);
+    if (!approx.IsDone() || !(approx.MaxError()<=tol)) throw std::runtime_error("surface approximation failed");
+    patch=approx.Surface();
+    maximum=std::max(maximum,approx.MaxError());
+    for (int j=0;j<=40;++j) for (int k=0;k<=40;++k) {
+      const double x=u+(r-u)*j/40., y=v+(t-v)*k/40.;
+      const double d=source->Value(x,y).Distance(patch->Value(x,y));
+      if (!(d<=tol)) throw std::runtime_error("localized face exceeds tolerance at "+std::to_string(id));
+      maximum=std::max(maximum,d);
+    }
+    for (TopExp_Explorer edge(f,TopAbs_EDGE);edge.More();edge.Next()) {
+      auto e=TopoDS::Edge(edge.Current());
+      double a,b;
+      const auto uv=BRep_Tool::CurveOnSurface(e,f,a,b);
+      if (BRep_Tool::IsClosed(e,f) || uv.IsNull()) throw std::invalid_argument("seam or missing p-curve");
+      builder.UpdateEdge(e,uv,patch,loc,BRep_Tool::Tolerance(e));
+      builder.Range(e,patch,loc,a,b);
+    }
+    builder.UpdateFace(f,patch,loc,BRep_Tool::Tolerance(f));
+  }
+  if (!pending.empty()) throw std::invalid_argument("unknown bounded face "+std::to_string(*pending.begin()));
+  BRepGProp::VolumeProperties(shape,after);
+  if (!BRepCheck_Analyzer(shape).IsValid() || !(before.Mass()>0) ||
+      !(std::abs(after.Mass()-before.Mass())<=1e-6*before.Mass()))
+    throw std::runtime_error("bounded faces failed BREP validity or volume check");
+  return maximum;
+}
+
+void populate_geometry_records(GeometryModel& model, const TopoDS_Shape& shape,
+                               const std::map<int, std::string>& labels) {
+  int face_id = 1;
+  for (TopExp_Explorer explorer(shape, TopAbs_FACE); explorer.More();
+       explorer.Next(), ++face_id) {
+    const TopoDS_Face face = TopoDS::Face(explorer.Current());
+    GProp_GProps properties;
+    BRepGProp::SurfaceProperties(face, properties);
+    const gp_Pnt center = properties.CentreOfMass();
+
+    FaceRecord record;
+    record.id = face_id;
+    const BRepAdaptor_Surface surface(face);
+    record.surface_type = surface_type_name(surface.GetType());
+    if (surface.GetType()==GeomAbs_Cylinder || surface.GetType()==GeomAbs_Plane) {
+      const auto axis=surface.GetType()==GeomAbs_Cylinder ? surface.Cylinder().Axis() : surface.Plane().Axis();
+      const auto& d=axis.Direction(); const auto& o=axis.Location();
+      record.direction={d.X(),d.Y(),d.Z()}; record.axis_origin={o.X(),o.Y(),o.Z()};
+      if (surface.GetType()==GeomAbs_Cylinder) record.radius=surface.Cylinder().Radius();
+    }
+    if (surface.GetType()==GeomAbs_Torus) {
+      const auto torus=surface.Torus();
+      const auto axis=torus.Axis();
+      const auto& d=axis.Direction(); const auto& o=axis.Location();
+      record.direction={d.X(),d.Y(),d.Z()}; record.axis_origin={o.X(),o.Y(),o.Z()};
+      record.radius=torus.MinorRadius(); record.major_radius=torus.MajorRadius();
+    }
+    record.area = std::abs(properties.Mass());
+    record.centroid = {center.X(), center.Y(), center.Z()};
+    record.bbox = shape_bbox(face);
+    const auto label = labels.find(face_id);
+    record.name = label == labels.end() ? "face_" + std::to_string(face_id) : label->second;
+    record.digest = face_digest(record.surface_type, record.area, record.centroid, record.bbox);
+    model.faces.push_back(record);
+  }
+
+  int local_solid_id = 1;
+  for (TopExp_Explorer explorer(shape, TopAbs_SOLID); explorer.More();
+       explorer.Next(), ++local_solid_id) {
+    const TopoDS_Shape solid = explorer.Current();
+    GProp_GProps properties;
+    BRepGProp::VolumeProperties(solid, properties);
+    SolidRecord record;
+    record.id = local_solid_id;
+    record.volume = std::abs(properties.Mass());
+    record.bbox = shape_bbox(solid);
+    model.solids.push_back(record);
+  }
+}
+
+}  // namespace
+
+std::array<double, 6> GeometryModel::bbox() const {
+  if (faces.empty()) {
+    std::array<double, 6> zeros{};
+    return zeros;
+  }
+  std::array<double, 6> bounds = faces.front().bbox;
+  for (const FaceRecord& face : faces) {
+    bounds[0] = std::min(bounds[0], face.bbox[0]);
+    bounds[1] = std::min(bounds[1], face.bbox[1]);
+    bounds[2] = std::min(bounds[2], face.bbox[2]);
+    bounds[3] = std::max(bounds[3], face.bbox[3]);
+    bounds[4] = std::max(bounds[4], face.bbox[4]);
+    bounds[5] = std::max(bounds[5], face.bbox[5]);
+  }
+  return bounds;
+}
+
+const FaceRecord* GeometryModel::face_by_id(int id) const {
+  for (const FaceRecord& face : faces) {
+    if (face.id == id) {
+      return &face;
+    }
+  }
+  return nullptr;
+}
+
+bool GeometryModel::write_brep(const std::filesystem::path& path) const {
+  if (!shape) {
+    return false;
+  }
+  if (!path.parent_path().empty()) std::filesystem::create_directories(path.parent_path());
+  std::ofstream out(path,std::ios::binary);
+  if (!out) return false;
+  BRepTools::Write(shape->shape(),out);
+  return static_cast<bool>(out.flush());
+}
+
+GeometryModel load_geometry(const std::filesystem::path& path, const std::string& units,
+                            int solid_id, const std::vector<int>& bounded_faces) {
+  if (!std::filesystem::exists(path)) {
+    throw std::runtime_error("geometry not found: " + utf8(path));
+  }
+
+  const std::string suffix = lower(path.extension().string());
+  std::map<int, std::string> labels;
+  TopoDS_Shape shape;
+  std::string unit_name;
+  double length_unit = unit_to_meter(units);
+  if (suffix == ".step" || suffix == ".stp") {
+    shape = read_step(path, labels);
+    // OCCT 默认把 STEP 长度换算为系统单位毫米。
+    unit_name = "MM";
+    length_unit = 0.001;
+  } else if (suffix == ".brep") {
+    shape = read_brep(path);
+    unit_name = upper(units);
+  } else {
+    throw std::runtime_error("unsupported geometry format '" + suffix +
+                             "'; use STEP, STP or BREP");
+  }
+
+  GeometryModel model;
+  model.source = utf8(path);
+  model.promoted_shells=promote_closed_shells(shape);
+  if (solid_id) {
+    TopExp_Explorer it(shape,TopAbs_SOLID);
+    for (int i=1;i<solid_id && it.More();++i) it.Next();
+    if (!it.More() || solid_id<1) throw std::invalid_argument("unknown solid_id "+std::to_string(solid_id));
+    const auto selected=it.Current();
+    std::map<int,std::string> local;
+    int i=0;
+    for (TopExp_Explorer f(selected,TopAbs_FACE);f.More();f.Next()) {
+      ++i; int j=0;
+      if (!labels.empty()) for (TopExp_Explorer g(shape,TopAbs_FACE);g.More();g.Next()) {
+        ++j;
+        if (g.Current().IsSame(f.Current()) && labels.contains(j)) {local[i]=labels.at(j);break;}
+      }
+    }
+    labels=std::move(local);
+    shape=selected;
+    model.selected_solid=solid_id;
+  }
+  model.max_support_error=bound_periodic_supports(shape,bounded_faces);
+  model.bounded_faces=bounded_faces;
+  model.shape = std::make_shared<GeometryShape>(shape);
+  model.unit_name = unit_name;
+  model.length_unit = length_unit;
+
+  populate_geometry_records(model, shape, labels);
+  return model;
+}
+
+std::vector<GeometryModel> split_solid_models(const GeometryModel& model) {
+  std::vector<GeometryModel> result;
+  if (!model.shape || model.selected_solid) return result;
+  const TopoDS_Shape& root = model.shape->shape();
+  int solid_id = 0;
+  for (TopExp_Explorer explorer(root, TopAbs_SOLID); explorer.More(); explorer.Next()) {
+    ++solid_id;
+    GeometryModel region;
+    region.source = model.source;
+    region.promoted_shells = model.promoted_shells;
+    region.selected_solid = solid_id;
+    region.unit_name = model.unit_name;
+    region.length_unit = model.length_unit;
+    region.shape = std::make_shared<GeometryShape>(explorer.Current());
+    populate_geometry_records(region, explorer.Current(), {});
+    result.push_back(std::move(region));
+  }
+  return result;
+}
+
+TessellatedGeometry tessellate_geometry(const GeometryModel& model, double linear_deflection) {
+  TessellatedGeometry result;
+  if (!model.shape) {
+    return result;
+  }
+  const TopoDS_Shape& shape = model.shape->shape();
+  if (linear_deflection <= 0.0) {
+    const std::array<double, 6> box = model.bbox();
+    const double dx = box[3] - box[0];
+    const double dy = box[4] - box[1];
+    const double dz = box[5] - box[2];
+    linear_deflection = std::max(std::sqrt(dx * dx + dy * dy + dz * dz) * 0.002, 1e-7);
+  }
+
+  BRepMesh_IncrementalMesh mesher(shape, linear_deflection, Standard_False, 0.5, Standard_True);
+  if (!mesher.IsDone()) {
+    return result;
+  }
+
+  int face_id = 1;
+  for (TopExp_Explorer explorer(shape, TopAbs_FACE); explorer.More();
+       explorer.Next(), ++face_id) {
+    const TopoDS_Face face = TopoDS::Face(explorer.Current());
+    TopLoc_Location location;
+    Handle(Poly_Triangulation) triangulation = BRep_Tool::Triangulation(face, location);
+    if (triangulation.IsNull()) {
+      continue;
+    }
+    const gp_Trsf transform = location.Transformation();
+    const int offset = static_cast<int>(result.vertices.size());
+    for (Standard_Integer node = 1; node <= triangulation->NbNodes(); ++node) {
+      const gp_Pnt point = triangulation->Node(node).Transformed(transform);
+      result.vertices.push_back({point.X(), point.Y(), point.Z()});
+    }
+    const bool reversed = face.Orientation() == TopAbs_REVERSED;
+    for (Standard_Integer index = 1; index <= triangulation->NbTriangles(); ++index) {
+      Standard_Integer a = 0;
+      Standard_Integer b = 0;
+      Standard_Integer c = 0;
+      triangulation->Triangle(index).Get(a, b, c);
+      TessellatedGeometry::Triangle triangle;
+      triangle.face_id = face_id;
+      if (reversed) {
+        triangle.nodes[0] = offset + a - 1;
+        triangle.nodes[1] = offset + c - 1;
+        triangle.nodes[2] = offset + b - 1;
+      } else {
+        triangle.nodes[0] = offset + a - 1;
+        triangle.nodes[1] = offset + b - 1;
+        triangle.nodes[2] = offset + c - 1;
+      }
+      result.triangles.push_back(triangle);
+    }
+  }
+  return result;
+}
+
+}  // namespace meshflow

@@ -1,0 +1,47 @@
+{
+  "units": "mm",
+  "geometry": {
+    "path": "fan.stp",
+    "solid_id": 3,
+    "bounded_faces": []
+  },
+  "sizing": {
+    "global_size": 24,
+    "min_size": 2.4
+  },
+  "algorithm": "polyhedral",
+  "polyhedral": {
+    "enabled": true,
+    "strategy": "native"
+  },
+  "selections": [
+    {
+      "name": "base",
+      "selector": {
+        "kind": "cad_face",
+        "face_ids": [
+          1
+        ]
+      },
+      "patch_type": "patch",
+      "bc_type": "generic"
+    },
+    {
+      "name": "farfield",
+      "selector": {
+        "kind": "cad_face",
+        "face_ids": [
+          2
+        ]
+      },
+      "patch_type": "patch",
+      "bc_type": "generic"
+    }
+  ],
+  "export": [
+    {
+      "format": "vtk",
+      "path": "mesh.vtk"
+    }
+  ]
+}

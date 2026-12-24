@@ -1,0 +1,150 @@
+{
+  "schema_version": "1.0",
+  "units": "m",
+  "regions": [
+    {
+      "name": "rotor",
+      "geometry": {
+        "path": "rotor.brep",
+        "format": "brep"
+      },
+      "algorithm": "netgen",
+      "selections": [
+        {
+          "name": "rotor_walls",
+          "selector": {
+            "kind": "predicate"
+          },
+          "patch_type": "wall",
+          "bc_type": "wall"
+        },
+        {
+          "name": "blade_hub",
+          "selector": {
+            "kind": "cad_face",
+            "face_ids": [
+              4,
+              5,
+              6,
+              7,
+              8,
+              9,
+              10,
+              11,
+              12,
+              13,
+              14,
+              15,
+              16,
+              17,
+              18,
+              19,
+              20,
+              21,
+              22,
+              23,
+              24
+            ]
+          },
+          "patch_type": "wall",
+          "bc_type": "wall"
+        },
+        {
+          "name": "rotor_interface",
+          "selector": {
+            "kind": "cad_face",
+            "face_id": 1
+          },
+          "patch_type": "patch",
+          "bc_type": "interface"
+        }
+      ],
+      "sizing": {
+        "global_size": 0.4,
+        "min_size": 0.04
+      },
+      "polyhedral": {
+        "enabled": true,
+        "strategy": "agglomerate",
+        "max_faces": 16
+      },
+      "boundary_layer": {
+        "selection": "blade_hub",
+        "first_layer_height": 0.01,
+        "layers": 2,
+        "growth_ratio": 1.2
+      }
+    },
+    {
+      "name": "stator",
+      "geometry": {
+        "path": "stator.brep",
+        "format": "brep"
+      },
+      "algorithm": "netgen",
+      "selections": [
+        {
+          "name": "stator_walls",
+          "selector": {
+            "kind": "predicate"
+          },
+          "patch_type": "wall",
+          "bc_type": "wall"
+        },
+        {
+          "name": "stator_interface",
+          "selector": {
+            "kind": "cad_face",
+            "face_id": 4
+          },
+          "patch_type": "patch",
+          "bc_type": "interface"
+        }
+      ],
+      "sizing": {
+        "global_size": 0.4,
+        "min_size": 0.09
+      },
+      "polyhedral": {
+        "enabled": true,
+        "strategy": "agglomerate",
+        "max_faces": 16
+      }
+    }
+  ],
+  "interfaces": [
+    {
+      "name": "fan_interface",
+      "side_a": {
+        "region": "rotor",
+        "selection": "rotor_interface"
+      },
+      "side_b": {
+        "region": "stator",
+        "selection": "stator_interface"
+      },
+      "motion": "mrf",
+      "conformity": "auto",
+      "axis": [
+        1.0,
+        0.0,
+        0.0
+      ],
+      "origin": [
+        0.0,
+        0.0,
+        0.0
+      ],
+      "angular_velocity": 0.0
+    }
+  ],
+  "export": [
+    {
+      "format": "polymesh",
+      "path": "exports/polyMesh"
+    }
+  ],
+  "gui": {
+    "output_dir": "C:\\Users\\25832\\Desktop\\gmesh2\\gmesh2\\meshflow\\case"
+  }
+}

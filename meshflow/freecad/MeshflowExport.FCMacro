@@ -1,0 +1,264 @@
+"""FreeCAD 宏：导出一个或多个 Body，并可选择运行 meshflow。"""
+
+import json
+import os
+import shutil
+import subprocess
+from pathlib import Path
+
+import FreeCAD
+import FreeCADGui
+import Import
+import Part
+
+try:
+    from PySide6 import QtWidgets
+except ImportError:
+    from PySide2 import QtWidgets
+
+
+def _selected_shapes():
+    objects = []
+    seen = set()
+    for selection in FreeCADGui.Selection.getSelectionEx():
+        obj = selection.Object
+        if obj is None or not hasattr(obj, "Shape") or obj.Name in seen:
+            continue
+        if obj.Shape.isNull():
+            continue
+        seen.add(obj.Name)
+        objects.append(obj)
+    return objects
+
+
+def _safe_name(value):
+    return "".join(c if c.isalnum() or c in "._-" else "_" for c in value) or "region"
+
+
+def _region_names(objects):
+    names = []
+    for index, obj in enumerate(objects):
+        base = _safe_name(obj.Label)
+        name = base
+        suffix = 2
+        while name in names:
+            name = f"{base}_{suffix}"
+            suffix += 1
+        names.append(name)
+    return names
+
+
+def _contact_definitions(objects, region_names):
+    selections = {name: [] for name in region_names}
+    interfaces = []
+    used = set()
+    for left in range(len(objects)):
+        for right in range(left + 1, len(objects)):
+            for left_index, left_face in enumerate(objects[left].Shape.Faces):
+                for right_index, right_face in enumerate(objects[right].Shape.Faces):
+                    if (left, left_index) in used or (right, right_index) in used:
+                        continue
+                    max_area = max(float(left_face.Area), float(right_face.Area), 1e-30)
+                    if abs(float(left_face.Area - right_face.Area)) / max_area > 1e-6:
+                        continue
+                    if left_face.CenterOfMass.sub(right_face.CenterOfMass).Length > max_area ** 0.5 * 1e-7:
+                        continue
+                    if float(left_face.distToShape(right_face)[0]) > max_area ** 0.5 * 1e-7:
+                        continue
+                    number = len(interfaces) + 1
+                    selection_name = f"contact_{number}"
+                    interface_name = f"interface_{number}"
+                    for region_name, face_index in (
+                        (region_names[left], left_index + 1),
+                        (region_names[right], right_index + 1),
+                    ):
+                        selections[region_name].append({
+                            "name": selection_name,
+                            "selector": {"kind": "cad_face", "face_id": face_index},
+                            "patch_type": "patch",
+                            "bc_type": "interface",
+                        })
+                    interfaces.append({
+                        "name": interface_name,
+                        "side_a": {"region": region_names[left], "selection": selection_name},
+                        "side_b": {"region": region_names[right], "selection": selection_name},
+                        "motion": "fixed",
+                        "conformity": "auto",
+                    })
+                    used.add((left, left_index))
+                    used.add((right, right_index))
+    return selections, interfaces
+
+
+def _region_settings(global_size, min_size, multiregion):
+    settings = {
+        "algorithm": "cartesian",
+        "sizing": {"global_size": global_size, "min_size": min_size},
+        "polyhedral": {"enabled": True, "strategy": "native", "max_faces": 8},
+    }
+    if not multiregion:
+        settings["boundary_layer"] = {
+            "selection": "all",
+            "first_layer_height": max(global_size / 25.0, 0.01),
+            "layers": 3,
+            "growth_ratio": 1.2,
+        }
+    return settings
+
+
+def _build_recipe(objects, region_names, geometry_paths, diagonal, recipe_dir):
+    global_size = max(diagonal / 20.0, 0.5)
+    min_size = max(diagonal / 100.0, 0.05)
+    all_selection = {
+        "name": "all",
+        "selector": {"kind": "predicate"},
+        "patch_type": "wall",
+        "bc_type": "wall",
+    }
+    if len(objects) == 1:
+        recipe = {
+            "schema_version": "1.0",
+            "units": "mm",
+            "geometry": {
+                "path": geometry_paths[0].relative_to(recipe_dir).as_posix(),
+                "format": "brep" if geometry_paths[0].suffix.lower() == ".brep" else "step",
+            },
+            "selections": [all_selection],
+            "export": [
+                {"format": "polymesh", "path": "constant/polyMesh"},
+                {"format": "cgns", "path": "mesh.cgns"},
+            ],
+        }
+        recipe.update(_region_settings(global_size, min_size, False))
+        return recipe
+
+    contact_selections, interfaces = _contact_definitions(objects, region_names)
+    regions = []
+    for name, geometry in zip(region_names, geometry_paths):
+        region = {
+            "name": name,
+            "geometry": {
+                "path": geometry.relative_to(recipe_dir).as_posix(),
+                "format": "brep" if geometry.suffix.lower() == ".brep" else "step",
+            },
+            "selections": [dict(all_selection), *contact_selections[name]],
+        }
+        region.update(_region_settings(global_size, min_size, True))
+        regions.append(region)
+    return {
+        "schema_version": "1.0",
+        "units": "mm",
+        "regions": regions,
+        "interfaces": interfaces,
+        "export": [
+            {"format": "cgns", "path": "mesh.cgns"},
+            {"format": "solver", "path": "solver"},
+        ],
+    }
+
+
+def _meshflow_python():
+    return (
+        os.environ.get("MESHFLOW_PYTHON")
+        or shutil.which("py")
+        or shutil.which("python")
+        or shutil.which("python3")
+    )
+
+
+def _run_inspect(python, geometry, work_dir):
+    env = os.environ.copy()
+    source = os.environ.get("MESHFLOW_SRC")
+    if source:
+        env["PYTHONPATH"] = source + os.pathsep + env.get("PYTHONPATH", "")
+    command = [python, "-m", "meshflow.cli", "inspect", str(geometry), "--json"]
+    result = subprocess.run(command, cwd=work_dir, env=env, capture_output=True, text=True)
+    if result.returncode != 0:
+        return None, result.stderr.strip() or result.stdout.strip()
+    return json.loads(result.stdout), None
+
+
+def main():
+    objects = _selected_shapes()
+    if not objects:
+        QtWidgets.QMessageBox.warning(None, "meshflow", "Select at least one solid or Body first.")
+        return
+    work_dir = QtWidgets.QFileDialog.getExistingDirectory(
+        None, "Choose meshflow working directory", os.path.expanduser("~")
+    )
+    if not work_dir:
+        return
+    work_path = Path(work_dir)
+    assembly_name = _safe_name(objects[0].Label if len(objects) == 1 else "assembly")
+    format_name, _ = QtWidgets.QFileDialog.getSaveFileName(
+        None, "Export CAD for meshflow", str(work_path / f"{assembly_name}.step"),
+        "STEP (*.step *.stp);;BREP (*.brep)",
+    )
+    if not format_name:
+        return
+    geometry = Path(format_name)
+    if geometry.suffix.lower() not in {".step", ".stp", ".brep"}:
+        geometry = geometry.with_suffix(".step")
+    region_names = _region_names(objects)
+    if len(objects) == 1:
+        geometry_paths = [geometry]
+        export_groups = [objects]
+    else:
+        region_dir = work_path / f"{geometry.stem}_regions"
+        region_dir.mkdir(parents=True, exist_ok=True)
+        geometry_paths = [region_dir / f"{name}{geometry.suffix}" for name in region_names]
+        export_groups = [[obj] for obj in objects]
+    for group, path in zip(export_groups, geometry_paths):
+        if path.suffix.lower() in {".step", ".stp"}:
+            Import.export(group, str(path))
+        else:
+            Part.export(group, str(path))
+
+    bbox = objects[0].Shape.BoundBox
+    for obj in objects[1:]:
+        bbox.add(obj.Shape.BoundBox)
+    diagonal = max(float(bbox.DiagonalLength), 1.0)
+    recipe = _build_recipe(objects, region_names, geometry_paths, diagonal, work_path)
+    recipe_path = work_path / f"{assembly_name}.recipe.json"
+    recipe_path.write_text(json.dumps(recipe, indent=2, ensure_ascii=False), encoding="utf-8")
+
+    python = _meshflow_python()
+    if python:
+        for path in geometry_paths:
+            faces, error = _run_inspect(python, path, work_dir)
+            if faces is not None:
+                path.with_suffix(".faces.json").write_text(
+                    json.dumps(faces, indent=2, ensure_ascii=False), encoding="utf-8"
+                )
+            elif error:
+                FreeCAD.Console.PrintWarning(f"meshflow inspect failed: {error}\n")
+    answer = QtWidgets.QMessageBox.question(
+        None, "meshflow", f"Exported {len(geometry_paths)} region(s).\nRun meshing now?",
+        QtWidgets.QMessageBox.Yes | QtWidgets.QMessageBox.No,
+    )
+    if answer != QtWidgets.QMessageBox.Yes:
+        FreeCAD.Console.PrintMessage(f"Recipe: {recipe_path}\n")
+        return
+    if not python:
+        QtWidgets.QMessageBox.critical(
+            None, "meshflow",
+            "Python was not found. Set MESHFLOW_PYTHON to the Python executable that has meshflow installed.",
+        )
+        return
+    case_dir = work_path / f"{assembly_name}_case"
+    env = os.environ.copy()
+    source = os.environ.get("MESHFLOW_SRC")
+    if source:
+        env["PYTHONPATH"] = source + os.pathsep + env.get("PYTHONPATH", "")
+    command = [python, "-m", "meshflow.cli", "run", str(recipe_path), "--out", str(case_dir)]
+    FreeCAD.Console.PrintMessage("Running: " + " ".join(command) + "\n")
+    result = subprocess.run(command, cwd=work_dir, env=env, capture_output=True, text=True)
+    if result.returncode != 0:
+        QtWidgets.QMessageBox.critical(None, "meshflow", (result.stderr or result.stdout).strip()[-2000:])
+        return
+    FreeCAD.Console.PrintMessage(result.stdout)
+    QtWidgets.QMessageBox.information(None, "meshflow", f"Case written to:\n{case_dir}")
+
+
+if __name__ == "__main__":
+    main()

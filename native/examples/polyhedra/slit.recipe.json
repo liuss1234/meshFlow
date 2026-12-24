@@ -1,0 +1,72 @@
+{
+  "units": "mm",
+  "export": [
+    {
+      "format": "vtk",
+      "path": "mesh.vtk"
+    }
+  ],
+  "geometry": {
+    "path": "slit.step"
+  },
+  "sizing": {
+    "global_size": 0.45,
+    "min_size": 0.1
+  },
+  "algorithm": "polyhedral",
+  "polyhedral": {
+    "enabled": true,
+    "strategy": "native"
+  },
+  "selections": [
+    {
+      "name": "inlet",
+      "selector": {
+        "kind": "cad_face",
+        "face_id": 1
+      },
+      "patch_type": "patch",
+      "bc_type": "inflow"
+    },
+    {
+      "name": "outlet",
+      "selector": {
+        "kind": "cad_face",
+        "face_id": 2
+      },
+      "patch_type": "patch",
+      "bc_type": "outflow"
+    },
+    {
+      "name": "walls",
+      "selector": {
+        "kind": "cad_face",
+        "face_ids": [
+          5,
+          6
+        ]
+      },
+      "patch_type": "wall",
+      "bc_type": "wall"
+    },
+    {
+      "name": "sides",
+      "selector": {
+        "kind": "cad_face",
+        "face_ids": [
+          3,
+          4
+        ]
+      },
+      "patch_type": "symmetry",
+      "bc_type": "symmetry"
+    }
+  ],
+  "boundary_layer": {
+    "selection": "walls",
+    "first_layer_height": 0.04,
+    "layers": 7,
+    "growth_ratio": 1.25,
+    "collision_mode": "compress"
+  }
+}

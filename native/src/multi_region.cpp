@@ -1,0 +1,254 @@
+#include "meshflow/multi_region.hpp"
+
+#include <algorithm>
+#include <cctype>
+#include <cmath>
+#include <limits>
+#include <map>
+#include <set>
+#include <stdexcept>
+#include <string>
+
+#include <nlohmann/json.hpp>
+
+#include "meshflow/size_hint.hpp"
+
+namespace meshflow {
+namespace {
+
+using json = nlohmann::json;
+
+double vector_norm(const Vec3& value) {
+  return std::sqrt(value.x * value.x + value.y * value.y + value.z * value.z);
+}
+
+double vector_dot(const Vec3& a, const Vec3& b) {
+  return a.x * b.x + a.y * b.y + a.z * b.z;
+}
+
+bool nearly_equal(double a, double b, double tolerance) {
+  return std::abs(a - b) <= tolerance;
+}
+
+bool plane_match(const FaceRecord& a, const FaceRecord& b, double tolerance) {
+  const double length_a = vector_norm(a.direction);
+  const double length_b = vector_norm(b.direction);
+  if (!(length_a > 0.0 && length_b > 0.0)) return true;
+  const double alignment = std::abs(vector_dot(a.direction, b.direction)) / (length_a * length_b);
+  if (alignment < 0.999999) return false;
+  const Vec3 normal{a.direction.x / length_a, a.direction.y / length_a, a.direction.z / length_a};
+  const Vec3 delta{b.centroid.x - a.centroid.x, b.centroid.y - a.centroid.y,
+                   b.centroid.z - a.centroid.z};
+  return std::abs(vector_dot(normal, delta)) <= tolerance;
+}
+
+bool cylinder_match(const FaceRecord& a, const FaceRecord& b, double tolerance) {
+  if (!nearly_equal(a.radius, b.radius, tolerance + 1e-6 * std::max({a.radius, b.radius, 1.0})))
+    return false;
+  const double length_a = vector_norm(a.direction);
+  const double length_b = vector_norm(b.direction);
+  if (!(length_a > 0.0 && length_b > 0.0)) return true;
+  const double alignment = std::abs(vector_dot(a.direction, b.direction)) / (length_a * length_b);
+  if (alignment < 0.999999) return false;
+  const Vec3 normal{a.direction.x / length_a, a.direction.y / length_a, a.direction.z / length_a};
+  const Vec3 delta{b.axis_origin.x - a.axis_origin.x, b.axis_origin.y - a.axis_origin.y,
+                   b.axis_origin.z - a.axis_origin.z};
+  const Vec3 perpendicular{delta.x - normal.x * vector_dot(delta, normal),
+                           delta.y - normal.y * vector_dot(delta, normal),
+                           delta.z - normal.z * vector_dot(delta, normal)};
+  return vector_norm(perpendicular) <= tolerance;
+}
+
+bool faces_match(const FaceRecord& a, const FaceRecord& b, double tolerance) {
+  if (a.surface_type != b.surface_type) return false;
+  const Vec3 delta{b.centroid.x - a.centroid.x, b.centroid.y - a.centroid.y,
+                   b.centroid.z - a.centroid.z};
+  if (vector_norm(delta) > tolerance) return false;
+  for (int axis = 0; axis < 6; ++axis)
+    if (!nearly_equal(a.bbox[axis], b.bbox[axis], tolerance)) return false;
+  if (!nearly_equal(a.area, b.area, 1e-5 * std::max({a.area, b.area, 1e-30}))) return false;
+  if (a.surface_type == "plane") return plane_match(a, b, tolerance);
+  if (a.surface_type == "cylinder") return cylinder_match(a, b, tolerance);
+  return true;
+}
+
+double union_diagonal(const std::vector<GeometryModel>& regions) {
+  bool first = true;
+  std::array<double, 6> bounds{};
+  for (const GeometryModel& region : regions) {
+    if (region.faces.empty()) continue;
+    const auto box = region.bbox();
+    if (first) {
+      bounds = box;
+      first = false;
+      continue;
+    }
+    for (int k = 0; k < 3; ++k) {
+      bounds[k] = std::min(bounds[k], box[k]);
+      bounds[k + 3] = std::max(bounds[k + 3], box[k + 3]);
+    }
+  }
+  if (first) return 1.0;
+  const double dx = bounds[3] - bounds[0];
+  const double dy = bounds[4] - bounds[1];
+  const double dz = bounds[5] - bounds[2];
+  return std::max(std::sqrt(dx * dx + dy * dy + dz * dz), 1e-12);
+}
+
+std::string sanitize_name(const std::string& name, const std::string& fallback) {
+  std::string result;
+  for (unsigned char c : name) {
+    if (std::isalnum(c) || c == '_' || c == '-') result.push_back(static_cast<char>(c));
+    else if (!result.empty() && result.back() != '_') result.push_back('_');
+  }
+  while (!result.empty() && result.back() == '_') result.pop_back();
+  if (result.empty() || result == "-") return fallback;
+  if (result.size() > 48) result.resize(48);
+  return result;
+}
+
+std::string geometry_format(const std::string& path) {
+  const auto dot = path.find_last_of('.');
+  if (dot == std::string::npos) return {};
+  std::string extension = path.substr(dot + 1);
+  for (char& c : extension) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+  if (extension == "stp" || extension == "step") return "step";
+  if (extension == "brep") return "brep";
+  if (extension == "iges" || extension == "igs") return "iges";
+  return {};
+}
+
+}  // namespace
+
+MultiRegionPlan plan_multi_region(const std::vector<GeometryModel>& regions,
+                                  const std::vector<std::string>& names,
+                                  const std::string& source_path,
+                                  const std::string& units) {
+  if (regions.size() < 2) throw std::invalid_argument("多区域导入需要至少两个封闭实体");
+
+  MultiRegionPlan plan;
+  for (std::size_t index = 0; index < regions.size(); ++index) {
+    const std::string fallback = "region_" + std::to_string(index + 1);
+    std::string name = sanitize_name(index < names.size() ? names[index] : std::string{}, fallback);
+    std::string unique = name;
+    int suffix = 2;
+    while (std::find(plan.region_names.begin(), plan.region_names.end(), unique) !=
+           plan.region_names.end()) {
+      unique = name + "_" + std::to_string(suffix++);
+    }
+    plan.region_names.push_back(unique);
+  }
+
+  const double diagonal = union_diagonal(regions);
+  const double tolerance = std::max(diagonal * 1e-6, 1e-9);
+  for (std::size_t a = 0; a < regions.size(); ++a) {
+    for (std::size_t b = a + 1; b < regions.size(); ++b) {
+      std::set<int> used_b;
+      InterfacePair pair;
+      pair.name = "interface_" + std::to_string(plan.interfaces.size() + 1);
+      pair.region_a = plan.region_names[a];
+      pair.region_b = plan.region_names[b];
+      pair.selection_a = pair.name;
+      pair.selection_b = pair.name;
+      for (const FaceRecord& face_a : regions[a].faces) {
+        const FaceRecord* best = nullptr;
+        double best_distance = std::numeric_limits<double>::max();
+        for (const FaceRecord& face_b : regions[b].faces) {
+          if (used_b.contains(face_b.id) || !faces_match(face_a, face_b, tolerance)) continue;
+          const Vec3 delta{face_a.centroid.x - face_b.centroid.x,
+                           face_a.centroid.y - face_b.centroid.y,
+                           face_a.centroid.z - face_b.centroid.z};
+          const double distance = vector_norm(delta);
+          if (distance < best_distance) {
+            best_distance = distance;
+            best = &face_b;
+          }
+        }
+        if (best == nullptr) continue;
+        used_b.insert(best->id);
+        pair.faces_a.push_back(face_a.id);
+        pair.faces_b.push_back(best->id);
+        pair.area += face_a.area;
+      }
+      if (!pair.faces_a.empty()) plan.interfaces.push_back(std::move(pair));
+    }
+  }
+
+  const std::string format = geometry_format(source_path);
+  json region_entries = json::array();
+  for (std::size_t index = 0; index < regions.size(); ++index) {
+    const GeometryModel& model = regions[index];
+    const std::string name = plan.region_names[index];
+    json selections = json::array();
+    std::set<int> interface_faces;
+    for (const InterfacePair& pair : plan.interfaces) {
+      std::vector<int> faces;
+      if (pair.region_a == name) faces = pair.faces_a;
+      else if (pair.region_b == name) faces = pair.faces_b;
+      else continue;
+      interface_faces.insert(faces.begin(), faces.end());
+      const std::string selection = pair.region_a == name ? pair.selection_a : pair.selection_b;
+      selections.push_back({{"name", selection},
+                            {"selector", {{"kind", "cad_face"}, {"face_ids", faces}}},
+                            {"patch_type", "patch"},
+                            {"bc_type", "interface"}});
+    }
+    std::vector<int> walls;
+    for (const FaceRecord& face : model.faces)
+      if (!interface_faces.contains(face.id)) walls.push_back(face.id);
+    if (!walls.empty()) {
+      selections.push_back({{"name", "walls"},
+                            {"selector", {{"kind", "cad_face"}, {"face_ids", walls}}},
+                            {"patch_type", "wall"},
+                            {"bc_type", "wall"}});
+    }
+
+    double global_size = 0.0;
+    double min_size = 0.0;
+    const size_hint::Plan hint = size_hint::analyze(model);
+    if (hint.valid()) {
+      const auto range = size_hint::range(hint, 1);
+      global_size = range.maximum;
+      min_size = range.minimum;
+    } else {
+      const auto box = model.bbox();
+      const double dx = box[3] - box[0];
+      const double dy = box[4] - box[1];
+      const double dz = box[5] - box[2];
+      global_size = std::max(std::sqrt(dx * dx + dy * dy + dz * dz) / 20.0, 1e-9);
+      min_size = std::max(global_size / 10.0, 1e-12);
+    }
+    if (!(min_size > 0.0 && global_size >= min_size)) {
+      global_size = std::max(global_size, 1e-9);
+      min_size = std::max(std::min(min_size > 0.0 ? min_size : global_size / 10.0, global_size), 1e-12);
+    }
+
+    json geometry{{"path", source_path}, {"solid_id", model.selected_solid > 0 ? model.selected_solid
+                                                                               : static_cast<int>(index + 1)}};
+    if (!format.empty()) geometry["format"] = format;
+    json region{{"name", name},
+                {"geometry", geometry},
+                {"algorithm", "polyhedral"},
+                {"polyhedral", {{"enabled", true}, {"strategy", "native"}, {"max_faces", 16}}},
+                {"sizing", {{"global_size", global_size}, {"min_size", min_size}}},
+                {"selections", selections}};
+    region_entries.push_back(std::move(region));
+  }
+
+  json interface_entries = json::array();
+  for (const InterfacePair& pair : plan.interfaces) {
+    interface_entries.push_back({{"name", pair.name},
+                                 {"side_a", {{"region", pair.region_a}, {"selection", pair.selection_a}}},
+                                 {"side_b", {{"region", pair.region_b}, {"selection", pair.selection_b}}},
+                                 {"motion", "fixed"},
+                                 {"conformity", "auto"}});
+  }
+  json recipe{{"schema_version", "1.0"},
+              {"units", units},
+              {"regions", region_entries},
+              {"interfaces", interface_entries}};
+  plan.recipe_json = recipe.dump(2);
+  return plan;
+}
+
+}  // namespace meshflow
