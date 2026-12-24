@@ -83,8 +83,22 @@ int main(int argc, char** argv) {
     window.findChild<QLineEdit*>("geometryPath")->setText(input);
     step(Workflow::Local);
     require(local->rowCount()==6, "CAD faces are missing");
-    workflow->renameFace(2, "Inlet");
-    require(local->item(1,0)->text().startsWith("Inlet"), "renameFace did not update sizing table");
+    workflow->renameFaces({{2, "Inlet"}, {3, "Outlet"}});
+    require(local->item(1,0)->text().startsWith("Inlet") &&
+            local->item(2,0)->text().startsWith("Outlet"),
+            "renameFaces did not update sizing table");
+    auto* firstFace = tree->findItems("face_1", Qt::MatchExactly | Qt::MatchRecursive).value(0);
+    require(firstFace != nullptr, "geometry tree has face_1");
+    tree->setCurrentItem(firstFace);
+    require(view->selectedGroups() == std::vector<int>({0}), "tree selection syncs viewport");
+    firstFace->setCheckState(0, Qt::Unchecked);
+    require(view->isGroupHidden(0), "tree checkbox hides face");
+    require(view->selectedGroups().empty() && tree->selectedItems().isEmpty(),
+            "hiding a selected face clears tree and viewport selection");
+    require(window.findChild<QLabel*>("properties")->text().contains("选中"),
+            "properties clears after hidden face selection");
+    firstFace->setCheckState(0, Qt::Checked);
+    require(!view->isGroupHidden(0), "rechecking tree item restores face");
     view->entityPicked(2,3);
     require(local->currentRow()==2, "pick did not select sizing row");
     local->item(2,1)->setText("-1");

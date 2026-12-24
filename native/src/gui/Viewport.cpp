@@ -192,13 +192,22 @@ void Viewport::setSelectedGroup(int group) {
 }
 
 void Viewport::setSelectedGroups(const std::vector<int>& groups) {
-  if (groups == selected_groups_) {
+  // 隐藏分组始终不参与选择，避免属性面板/重命名/隐藏操作作用到不可见面。
+  std::vector<int> next;
+  next.reserve(groups.size());
+  for (int group : groups) {
+    if (group < 0 || group >= static_cast<int>(content_.groups.size()) ||
+        isGroupHidden(group)) {
+      continue;
+    }
+    next.push_back(group);
+  }
+  std::sort(next.begin(), next.end());
+  next.erase(std::unique(next.begin(), next.end()), next.end());
+  if (next == selected_groups_) {
     return;
   }
-  selected_groups_ = groups;
-  std::sort(selected_groups_.begin(), selected_groups_.end());
-  selected_groups_.erase(std::unique(selected_groups_.begin(), selected_groups_.end()),
-                         selected_groups_.end());
+  selected_groups_ = std::move(next);
   rebuildSelectionBuffers();
   update();
 }

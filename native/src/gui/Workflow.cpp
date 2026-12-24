@@ -1117,37 +1117,45 @@ void Workflow::execute() {
 }
 
 void Workflow::renameFace(int face_id, const QString& name) {
-  bool found = false;
+  renameFaces({{face_id, name}});
+}
+
+void Workflow::renameFaces(const std::vector<std::pair<int, QString>>& renames) {
+  if (renames.empty()) return;
+  // 框选上万个面批量重命名时，逐个面扫描模型与表格是 O(N×K) 会卡死界面；
+  // 这里先建 face_id → 新名称 映射，再各做一次线性扫描完成同步。
+  std::map<int, QString> names;
+  for (const auto& [face_id, name] : renames) names[face_id] = name;
+  std::map<int, QString> labels;  // face_id → 表格显示文本（含圆柱半径后缀）
   for (auto& face : layer_model_.faces) {
-    if (face.id == face_id) {
-      face.name = name.toStdString();
-      found = true;
-      break;
-    }
+    const auto found = names.find(face.id);
+    if (found == names.end()) continue;
+    face.name = found->second.toStdString();
+    QString text = found->second;
+    if (face.radius > 0) text += QString("  ·  R%1").arg(face.radius, 0, 'g', 6);
+    labels[face.id] = text;
   }
-  if (!found) return;
-  const auto* face = layer_model_.face_by_id(face_id);
-  QString text = name;
-  if (face != nullptr && face->radius > 0)
-    text += QString("  ·  R%1").arg(face->radius, 0, 'g', 6);
+  if (labels.empty()) return;
   for (auto* table : {sizing_, boundaries_}) {
     for (int row = 0; row < table->rowCount(); ++row) {
       auto* item = table->item(row, 0);
-      if (item != nullptr && item->data(Qt::UserRole).toInt() == face_id) {
-        item->setText(text);
-        break;
-      }
+      if (item == nullptr) continue;
+      const auto found = labels.find(item->data(Qt::UserRole).toInt());
+      if (found != labels.end()) item->setText(found->second);
     }
   }
   for (int index = 0; index < walls_->count(); ++index) {
     auto* item = walls_->item(index);
     const int row = item->data(Qt::UserRole).toInt();
-    if (row >= 0 && row < boundaries_->rowCount() &&
-        boundaries_->item(row, 0) != nullptr &&
-        boundaries_->item(row, 0)->data(Qt::UserRole).toInt() == face_id) {
-      item->setText(boundaries_->item(row, 0)->text());
-      item->setData(Qt::UserRole + 1, name);
-    }
+    if (row < 0 || row >= boundaries_->rowCount()) continue;
+    auto* boundary_item = boundaries_->item(row, 0);
+    if (boundary_item == nullptr) continue;
+    const int face_id = boundary_item->data(Qt::UserRole).toInt();
+    const auto found = labels.find(face_id);
+    if (found == labels.end()) continue;
+    item->setText(found->second);
+    const auto plain = names.find(face_id);
+    if (plain != names.end()) item->setData(Qt::UserRole + 1, plain->second);
   }
 }
 

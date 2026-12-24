@@ -62,6 +62,23 @@ std::uint64_t edge_key(int a, int b) {
   return (static_cast<std::uint64_t>(low) << 32) | high;
 }
 
+// 空间哈希桶键：用于近重合点检测，避免量化分桶边界漏检。
+struct GridKey {
+  long long x = 0;
+  long long y = 0;
+  long long z = 0;
+  bool operator==(const GridKey&) const = default;
+};
+
+struct GridKeyHash {
+  std::size_t operator()(const GridKey& key) const noexcept {
+    std::uint64_t hash = static_cast<std::uint64_t>(key.x) * 0x9e3779b97f4a7c15ULL;
+    hash ^= static_cast<std::uint64_t>(key.y) * 0xc2b2ae3d27d4eb4fULL + (hash << 6) + (hash >> 2);
+    hash ^= static_cast<std::uint64_t>(key.z) * 0x165667b19e3779f9ULL + (hash << 6) + (hash >> 2);
+    return static_cast<std::size_t>(hash ^ (hash >> 32));
+  }
+};
+
 double scaled_jacobian(const std::vector<Vec3>& points, const Cell& cell,
                        const std::vector<std::vector<int>>& faces) {
   if (cell.type!="tet" && cell.type!="hex" && cell.type!="prism" && cell.type!="pyramid")
@@ -621,16 +638,54 @@ CheckReport check_mesh(const PolyMesh& mesh, const Criteria& criteria,int target
 
   long long duplicate_points = 0;
   const double tolerance = diagonal * criteria.duplicate_tolerance;
-  if (tolerance > 0.0 && !mesh.points.empty()) {
-    std::map<std::tuple<long long, long long, long long>, long long> buckets;
-    for (const Vec3& point : mesh.points) {
-      const auto key = std::make_tuple(std::llround(point.x / tolerance),
-                                       std::llround(point.y / tolerance),
-                                       std::llround(point.z / tolerance));
-      ++buckets[key];
+  if (tolerance > 0.0 && mesh.points.size() > 1) {
+    // 空间哈希 + 27 邻域精确距离判定：量化分桶会让位于桶边界两侧、
+    // 实际距离小于容差的近重合点落入不同桶而漏检；这里对每个点检查
+    // 所在桶及相邻 26 个桶，并用并查集按真实距离 <= tolerance 合并。
+    const std::size_t point_count = mesh.points.size();
+    std::vector<int> parent(point_count);
+    std::iota(parent.begin(), parent.end(), 0);
+    std::function<int(int)> find_point = [&parent, &find_point](int node) {
+      if (parent[static_cast<std::size_t>(node)] != node) {
+        parent[static_cast<std::size_t>(node)] =
+            find_point(parent[static_cast<std::size_t>(node)]);
+      }
+      return parent[static_cast<std::size_t>(node)];
+    };
+    auto unite = [&](int left, int right) {
+      left = find_point(left);
+      right = find_point(right);
+      if (left != right) parent[static_cast<std::size_t>(left)] = right;
+    };
+    std::unordered_map<GridKey, std::vector<int>, GridKeyHash> buckets;
+    buckets.reserve(point_count * 2 + 1);
+    const double tolerance2 = tolerance * tolerance;
+    for (std::size_t index = 0; index < point_count; ++index) {
+      const Vec3& point = mesh.points[index];
+      const GridKey key{std::llround(point.x / tolerance), std::llround(point.y / tolerance),
+                        std::llround(point.z / tolerance)};
+      for (long long dx = -1; dx <= 1; ++dx) {
+        for (long long dy = -1; dy <= 1; ++dy) {
+          for (long long dz = -1; dz <= 1; ++dz) {
+            const auto bucket = buckets.find(GridKey{key.x + dx, key.y + dy, key.z + dz});
+            if (bucket == buckets.end()) continue;
+            for (int other : bucket->second) {
+              const Vec3& candidate = mesh.points[static_cast<std::size_t>(other)];
+              const double delta_x = point.x - candidate.x;
+              const double delta_y = point.y - candidate.y;
+              const double delta_z = point.z - candidate.z;
+              if (delta_x * delta_x + delta_y * delta_y + delta_z * delta_z <= tolerance2) {
+                unite(static_cast<int>(index), other);
+              }
+            }
+          }
+        }
+      }
+      buckets[key].push_back(static_cast<int>(index));
     }
-    for (const auto& [key, count] : buckets) {
-      duplicate_points += count - 1;
+    // 每个连通簇只保留一个点，其余计为冗余重合点。
+    for (std::size_t index = 0; index < point_count; ++index) {
+      if (find_point(static_cast<int>(index)) != static_cast<int>(index)) ++duplicate_points;
     }
   }
 

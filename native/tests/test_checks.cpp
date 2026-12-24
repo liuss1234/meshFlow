@@ -191,6 +191,64 @@ void test_angle_limit() {
   }), "singular interpolation is diagnosed independently");
 }
 
+void test_quality_aware_agglomeration() {
+  using namespace meshflow;
+  // 中心四棱锥（0..4）+ 小面外侧四面体（5）+ 大面外侧四面体（6）。
+  // 小共享面 {0,1,4} 在内部面排序中靠前，但大共享面 {0,2,4} 面积更大；
+  // 质量感知聚合应按共享面/体积优先级先合并四棱锥与大面四面体。
+  std::vector<Vec3> points = {
+      {0, 0, 0}, {0, 1, 0}, {2, 0, 0}, {2, 1, 0}, {1, 0.5, 2},
+      {-1, 0.5, 0.5}, {1, -1, 0.5}};
+  Cell pyramid{"polyhedron", {0, 1, 2, 3, 4},
+               {{0, 2, 3, 1}, {0, 2, 4}, {2, 3, 4}, {3, 1, 4}, {1, 0, 4}}};
+  Cell small_tet{"tet", {0, 1, 4, 5}, {{0, 1, 4}, {0, 1, 5}, {1, 4, 5}, {4, 0, 5}}};
+  Cell large_tet{"tet", {0, 2, 4, 6}, {{0, 2, 4}, {0, 2, 6}, {2, 4, 6}, {4, 0, 6}}};
+  PolyMesh mesh = from_cells(points, {pyramid, small_tet, large_tet});
+  const auto stats = agglomerate_cells(mesh, 8);
+  expect(stats.merged_pairs == 1 && mesh.cells.size() == 2,
+         "quality-aware agglomeration merges one pair");
+  const Cell* merged = nullptr;
+  for (const auto& cell : mesh.cells) {
+    if (cell.nodes.size() == 6) merged = &cell;
+  }
+  expect(merged != nullptr, "quality-aware agglomeration creates a six-node polyhedron");
+  if (merged != nullptr) {
+    const bool has_large_apex =
+        std::find(merged->nodes.begin(), merged->nodes.end(), 6) != merged->nodes.end();
+    const bool has_small_apex =
+        std::find(merged->nodes.begin(), merged->nodes.end(), 5) != merged->nodes.end();
+    expect(has_large_apex && !has_small_apex,
+           "quality-aware agglomeration prefers the larger shared face");
+  }
+  expect(check_mesh(mesh).pass, "agglomerated mesh remains valid");
+}
+
+void test_duplicate_points() {
+  using namespace meshflow;
+  Criteria criteria;
+  // 单位立方体对角线 sqrt(3)，设容差 0.2；两个近重合点跨越量化桶边界（0.09/0.2 与 0.11/0.2）。
+  criteria.duplicate_tolerance = 0.2 / std::sqrt(3.0);
+  // 点放在单位立方体内部，保持包围盒对角线为 sqrt(3)、容差为 0.2。
+  auto mesh = unit_cube(false);
+  mesh.points.push_back({0.09, 0.5, 0.5});
+  mesh.points.push_back({0.11, 0.5, 0.5});
+  expect(check_mesh(mesh, criteria).topology.duplicate_points == 1,
+         "duplicate points across spatial bucket boundary are detected");
+
+  auto spaced = unit_cube(false);
+  spaced.points.push_back({0.09, 0.5, 0.5});
+  spaced.points.push_back({0.11, 0.8, 0.5});
+  expect(check_mesh(spaced, criteria).topology.duplicate_points == 0,
+         "points farther than tolerance are not duplicates");
+
+  auto chain = unit_cube(false);
+  chain.points.push_back({0.0, 0.5, 0.5});
+  chain.points.push_back({0.15, 0.5, 0.5});
+  chain.points.push_back({0.30, 0.5, 0.5});
+  expect(check_mesh(chain, criteria).topology.duplicate_points == 2,
+         "transitive duplicate cluster counts redundant points");
+}
+
 void test_criteria_json() {
   const meshflow::Criteria defaults = meshflow::load_criteria("{}");
   expect(std::abs(defaults.non_orthogonal_fail - 90.0) < 1e-12, "criteria: default fail angle");
@@ -214,6 +272,8 @@ int main() {
   test_volume_jump_repair();
   test_inverted_cell_fails();
   test_angle_limit();
+  test_quality_aware_agglomeration();
+  test_duplicate_points();
   test_criteria_json();
   if (failures != 0) {
     std::cerr << failures << " check(s) failed\n";

@@ -2,6 +2,8 @@
 
 #include <QWidget>
 #include <array>
+#include <utility>
+#include <vector>
 #include "meshflow/geometry.hpp"
 #include "meshflow/size_hint.hpp"
 
@@ -31,6 +33,8 @@ class Workflow : public QWidget {
   void exported(const QString& path);
   void picked(int group);
   void renameFace(int face_id, const QString& name);
+  // 批量重命名 CAD 面：一次建立索引后同步更新模型、尺寸表与边界表。
+  void renameFaces(const std::vector<std::pair<int, QString>>& renames);
   void fail(const QString& error);
   void goTo(int step);
   QString units() const;

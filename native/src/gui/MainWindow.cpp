@@ -727,6 +727,10 @@ void MainWindow::buildUi() {
       if (group_items_[i] && group_items_[i]->checkState(0) == Qt::Unchecked) hidden.push_back(i);
     }
     viewport_->setHiddenGroups(hidden);
+    // 刚被隐藏的面若仍选中，Viewport 会把它移出选择；同步树选择与属性面板，
+    // 避免隐藏后面仍显示为选中并参与重命名/属性统计。
+    selectTreeGroups(viewport_->selectedGroups());
+    updateProperties();
   });
   connect(fit_action, &QAction::triggered, this, [this] {
     viewport_->fitView();
@@ -2139,6 +2143,8 @@ void MainWindow::renameSelectedFaces() {
   if (input.isEmpty()) return;
 
   QString summary;
+  std::vector<std::pair<int, QString>> renames;
+  renames.reserve(groups.size());
   {
     const QSignalBlocker guard(tree_);
     const bool bulk = groups.size() > 32;
@@ -2152,11 +2158,13 @@ void MainWindow::renameSelectedFaces() {
       if (group < static_cast<int>(group_items_.size()) && group_items_[static_cast<std::size_t>(group)] != nullptr) {
         group_items_[static_cast<std::size_t>(group)]->setText(0, name);
       }
-      workflow_->renameFace(face.id, name);
+      renames.emplace_back(face.id, name);
       if (summary.isEmpty()) summary = name;
     }
     if (bulk) tree_->setUpdatesEnabled(true);
   }
+  // 批量更新 Workflow 的模型面名、尺寸表与边界表，避免逐面线性扫描卡顿。
+  workflow_->renameFaces(renames);
   updateProperties();
   viewport_->update();
   appendLog(groups.size() == 1

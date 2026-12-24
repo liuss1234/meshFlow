@@ -73,9 +73,54 @@ AgglomerationStats agglomerate_cells(PolyMesh& mesh, int max_faces, bool avoid_w
   std::vector<bool> used(mesh.cells.size());
   for (const auto& cell : mesh.cells) centers.push_back(center_of(mesh, cell));
   std::vector<Cell> cells;
+  // 质量感知配对顺序（参考 R3MG / VEM 聚合的紧凑性思想）：用共享面面积除以
+  // 两单元总体积的 2/3 次幂作为优先级，优先合并接触面相对较大的紧凑单元对，
+  // 避免按面索引顺序贪心产生细长聚集体；凸性、非正交、面权重与 max_faces
+  // 约束保持不变。体积和作用散度定理对各面几何一次累加，复杂度 O(F)。
+  std::vector<double> volume_sum(mesh.cells.size(), 0.0);  // 3×有符号体积
+  std::vector<double> shared_area(mesh.faces.size(), 0.0);
+  for (std::size_t i = 0; i < mesh.faces.size(); ++i) {
+    const Face& face = mesh.faces[i];
+    const FaceGeometry geometry = face_geometry(mesh.points, face.nodes);
+    if (face.owner >= 0 && static_cast<std::size_t>(face.owner) < mesh.cells.size()) {
+      volume_sum[static_cast<std::size_t>(face.owner)] +=
+          dot(geometry.normal, geometry.centroid - centers[static_cast<std::size_t>(face.owner)]) *
+          geometry.area;
+    }
+    if (face.neighbour >= 0 && static_cast<std::size_t>(face.neighbour) < mesh.cells.size()) {
+      volume_sum[static_cast<std::size_t>(face.neighbour)] -=
+          dot(geometry.normal,
+              geometry.centroid - centers[static_cast<std::size_t>(face.neighbour)]) *
+          geometry.area;
+      shared_area[i] = geometry.area;
+    }
+  }
+  struct PairOrder {
+    double score = 0.0;
+    std::size_t face = 0;
+  };
+  std::vector<PairOrder> order;
+  order.reserve(mesh.faces.size());
+  for (std::size_t i = 0; i < mesh.faces.size(); ++i) {
+    const Face& face = mesh.faces[i];
+    const int a = face.owner;
+    const int b = face.neighbour;
+    if (b < 0 || a < 0 || static_cast<std::size_t>(a) >= mesh.cells.size() ||
+        static_cast<std::size_t>(b) >= mesh.cells.size()) {
+      continue;
+    }
+    const double total = std::abs(volume_sum[static_cast<std::size_t>(a)]) +
+                         std::abs(volume_sum[static_cast<std::size_t>(b)]);
+    order.push_back({total > 0.0 ? shared_area[i] / std::cbrt(total * total) : 0.0, i});
+  }
+  std::stable_sort(order.begin(), order.end(), [](const PairOrder& left, const PairOrder& right) {
+    if (left.score != right.score) return left.score > right.score;
+    return left.face < right.face;
+  });
   // from_cells 已按节点键排序。每次合并同时更新两侧质心，后续合并按最终相邻
   // 质心复核同一内部面；每个原始单元至多合并一次，无需迭代拆回整张网格。
-  for (std::size_t i = 0; i < mesh.faces.size(); ++i) {
+  for (const PairOrder& item : order) {
+    const std::size_t i = item.face;
     const Face& face = mesh.faces[i];
     const int a = face.owner, b = face.neighbour;
     if (b < 0 || used.at(a) || used.at(b)) continue;

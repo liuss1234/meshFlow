@@ -536,6 +536,13 @@ std::array<double, 6> GeometryModel::bbox() const {
 }
 
 const FaceRecord* GeometryModel::face_by_id(int id) const {
+  if (id <= 0) return nullptr;
+  // 模型导入/拆分后的面编号总是从 1 连续递增；优先 O(1) 直查，
+  // 避免大模型在表面映射与批量重命名时反复线性扫描。
+  const std::size_t index = static_cast<std::size_t>(id - 1);
+  if (index < faces.size() && faces[index].id == id) {
+    return &faces[index];
+  }
   for (const FaceRecord& face : faces) {
     if (face.id == id) {
       return &face;
