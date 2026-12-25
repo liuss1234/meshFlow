@@ -123,11 +123,133 @@ bool triangle_intersects_rect(const QPointF triangle[3], const QRectF& rect) {
   return true;
 }
 
+// —— 视角立方体（ViewCube）静态几何与投影 ——
+// 面顺序：0=+X(右)，1=-X(左)，2=+Y(后)，3=-Y(前)，4=+Z(上)，5=-Z(下)。
+constexpr float kViewCubePixelScale = 26.0f;
+constexpr qreal kViewCubeOffset = 66.0;
+
+struct CubeFaceDef {
+  QVector3D normal;
+  std::array<int, 4> corners{};
+  const char* label = "";
+};
+
+struct CubeEdgeDef {
+  int face_a = 0;
+  int face_b = 0;
+  int vertex_a = 0;
+  int vertex_b = 0;
+};
+
+struct CubeGeometry {
+  std::array<QVector3D, 8> vertices{};
+  std::array<CubeFaceDef, 6> faces{};
+  std::array<CubeEdgeDef, 12> edges{};
+};
+
+const CubeGeometry& cube_geometry() {
+  static const CubeGeometry geometry = [] {
+    CubeGeometry result;
+    // 顶点编号按 (x 正?, y 正?, z 正?) 位编码：0=(-,-,-) … 7=(+,+,+)。
+    for (int i = 0; i < 8; ++i) {
+      result.vertices[static_cast<std::size_t>(i)] =
+          QVector3D((i & 1) ? 1.0f : -1.0f, (i & 2) ? 1.0f : -1.0f, (i & 4) ? 1.0f : -1.0f);
+    }
+    result.faces = {{
+        {QVector3D(1, 0, 0), {1, 3, 7, 5}, "右"},
+        {QVector3D(-1, 0, 0), {0, 4, 6, 2}, "左"},
+        {QVector3D(0, 1, 0), {2, 3, 7, 6}, "后"},
+        {QVector3D(0, -1, 0), {0, 1, 5, 4}, "前"},
+        {QVector3D(0, 0, 1), {4, 5, 7, 6}, "上"},
+        {QVector3D(0, 0, -1), {0, 2, 3, 1}, "下"},
+    }};
+    int edge_count = 0;
+    for (int a = 0; a < 6; ++a) {
+      for (int b = a + 1; b < 6; ++b) {
+        if (std::abs(QVector3D::dotProduct(result.faces[static_cast<std::size_t>(a)].normal,
+                                           result.faces[static_cast<std::size_t>(b)].normal)) >
+            0.5f) {
+          continue;
+        }
+        int shared[2] = {-1, -1};
+        int count = 0;
+        for (int va : result.faces[static_cast<std::size_t>(a)].corners) {
+          for (int vb : result.faces[static_cast<std::size_t>(b)].corners) {
+            if (va == vb && count < 2) shared[count++] = va;
+          }
+        }
+        if (count == 2 && edge_count < 12) {
+          result.edges[static_cast<std::size_t>(edge_count++)] = {a, b, shared[0], shared[1]};
+        }
+      }
+    }
+    return result;
+  }();
+  return geometry;
+}
+
+struct ProjectedCube {
+  std::array<QPointF, 8> points{};
+  std::array<float, 8> depth{};
+  std::array<bool, 8> vertex_visible{};
+  std::array<bool, 6> face_visible{};
+  std::array<float, 6> face_depth{};
+  std::array<float, 6> face_facing{};
+  std::array<bool, 12> edge_visible{};
+};
+
+ProjectedCube project_cube(const QMatrix4x4& view, const QPointF& center, float pixel_scale) {
+  const CubeGeometry& cube = cube_geometry();
+  ProjectedCube projected;
+  for (int i = 0; i < 8; ++i) {
+    const QVector3D camera = view.mapVector(cube.vertices[static_cast<std::size_t>(i)]);
+    projected.depth[static_cast<std::size_t>(i)] = camera.z();
+    projected.points[static_cast<std::size_t>(i)] =
+        center + QPointF(camera.x(), -camera.y()) * pixel_scale;
+  }
+  for (int i = 0; i < 6; ++i) {
+    const auto& face = cube.faces[static_cast<std::size_t>(i)];
+    const QVector3D normal = view.mapVector(face.normal);
+    projected.face_facing[static_cast<std::size_t>(i)] = normal.z();
+    projected.face_visible[static_cast<std::size_t>(i)] = normal.z() > 1e-4f;
+    float depth = 0.0f;
+    for (int vertex : face.corners) {
+      depth += projected.depth[static_cast<std::size_t>(vertex)];
+    }
+    projected.face_depth[static_cast<std::size_t>(i)] = depth * 0.25f;
+    if (projected.face_visible[static_cast<std::size_t>(i)]) {
+      for (int vertex : face.corners) {
+        projected.vertex_visible[static_cast<std::size_t>(vertex)] = true;
+      }
+    }
+  }
+  for (int i = 0; i < 12; ++i) {
+    const auto& edge = cube.edges[static_cast<std::size_t>(i)];
+    projected.edge_visible[static_cast<std::size_t>(i)] =
+        projected.face_visible[static_cast<std::size_t>(edge.face_a)] ||
+        projected.face_visible[static_cast<std::size_t>(edge.face_b)];
+  }
+  return projected;
+}
+
+double point_segment_distance2(const QPointF& point, const QPointF& a, const QPointF& b) {
+  const QPointF ab = b - a;
+  const double length2 = QPointF::dotProduct(ab, ab);
+  if (length2 <= 1e-12) {
+    const QPointF delta = point - a;
+    return QPointF::dotProduct(delta, delta);
+  }
+  const double parameter = std::clamp(QPointF::dotProduct(point - a, ab) / length2, 0.0, 1.0);
+  const QPointF delta = point - (a + ab * parameter);
+  return QPointF::dotProduct(delta, delta);
+}
+
 }  // namespace
 
 Viewport::Viewport(QWidget* parent) : QOpenGLWidget(parent) {
   setMinimumSize(420, 320);
-  setMouseTracking(false);
+  // 开启鼠标跟踪用于视角立方体悬停高亮；未按键移动时不会改变模型视角。
+  setMouseTracking(true);
   setFocusPolicy(Qt::StrongFocus);
   rubber_band_ = new QRubberBand(QRubberBand::Rectangle, this);
   rubber_band_->setStyleSheet("QRubberBand { border: 1px dashed #225a86; background: rgba(34,90,134,38); }");
@@ -316,6 +438,16 @@ void Viewport::setViewPreset(ViewPreset preset) {
       pitch_ = 0.0f;
       up_ = QVector3D(0, 0, 1);
       break;
+    case ViewPreset::Back:
+      yaw_ = kPi / 2.0f;
+      pitch_ = 0.0f;
+      up_ = QVector3D(0, 0, 1);
+      break;
+    case ViewPreset::Left:
+      yaw_ = kPi;
+      pitch_ = 0.0f;
+      up_ = QVector3D(0, 0, 1);
+      break;
     case ViewPreset::Right:
       yaw_ = 0.0f;
       pitch_ = 0.0f;
@@ -328,13 +460,186 @@ void Viewport::setViewPreset(ViewPreset preset) {
       pitch_ = kPi / 2.0f;
       up_ = QVector3D(0, 1, 0);
       break;
+    case ViewPreset::Bottom:
+      // 从下往上看：屏幕右为 +X、上为 -Y，保证左右方向不镜像翻转。
+      yaw_ = -kPi / 2.0f;
+      pitch_ = -kPi / 2.0f;
+      up_ = QVector3D(0, -1, 0);
+      break;
     case ViewPreset::Isometric:
       yaw_ = 0.78f;
       pitch_ = 0.42f;
       up_ = QVector3D(0, 0, 1);
       break;
   }
+  cube_hover_ = {};
   update();
+}
+
+void Viewport::setViewDirection(const QVector3D& direction, const QVector3D& up_hint) {
+  if (direction.lengthSquared() < 1e-12f) {
+    return;
+  }
+  const QVector3D dir = direction.normalized();
+  // 与 eyePosition()/forwardDirection() 的球坐标参数化保持严格一致。
+  yaw_ = std::atan2(dir.y(), dir.x());
+  pitch_ = std::asin(std::clamp(dir.z(), -1.0f, 1.0f));
+  // 将上方向提示投影到垂直于观察方向的平面，避免 lookAt 退化。
+  QVector3D up = up_hint - dir * QVector3D::dotProduct(up_hint, dir);
+  if (up.lengthSquared() < 1e-8f) {
+    const QVector3D fallback =
+        std::abs(dir.z()) > 0.9f ? QVector3D(0, 1, 0) : QVector3D(0, 0, 1);
+    up = fallback - dir * QVector3D::dotProduct(fallback, dir);
+  }
+  up_ = up.normalized();
+  cube_hover_ = {};
+  update();
+}
+
+void Viewport::setViewCubeVisible(bool visible) {
+  view_cube_visible_ = visible;
+  cube_hover_ = {};
+  cube_press_ = {};
+  update();
+}
+
+QPointF Viewport::viewCubeCenter() const {
+  return QPointF(width() - kViewCubeOffset, height() - kViewCubeOffset);
+}
+
+QPointF Viewport::viewCubeAnchor(ViewCubePart part, int index) const {
+  if (width() <= 0 || height() <= 0) {
+    return {};
+  }
+  const CubeGeometry& cube = cube_geometry();
+  const ProjectedCube projected =
+      project_cube(viewMatrix(), viewCubeCenter(), kViewCubePixelScale);
+  if (part == ViewCubePart::Face && index >= 0 && index < 6) {
+    QPointF sum;
+    for (int vertex : cube.faces[static_cast<std::size_t>(index)].corners) {
+      sum += projected.points[static_cast<std::size_t>(vertex)];
+    }
+    return sum / 4.0;
+  }
+  if (part == ViewCubePart::Edge && index >= 0 && index < 12) {
+    const auto& edge = cube.edges[static_cast<std::size_t>(index)];
+    return (projected.points[static_cast<std::size_t>(edge.vertex_a)] +
+            projected.points[static_cast<std::size_t>(edge.vertex_b)]) *
+           0.5;
+  }
+  if (part == ViewCubePart::Corner && index >= 0 && index < 8) {
+    return projected.points[static_cast<std::size_t>(index)];
+  }
+  return {};
+}
+
+Viewport::ViewCubeHit Viewport::viewCubeHitTest(const QPoint& position) const {
+  if (!view_cube_visible_ || width() < 150 || height() < 150) {
+    return {};
+  }
+  const CubeGeometry& cube = cube_geometry();
+  const ProjectedCube projected =
+      project_cube(viewMatrix(), viewCubeCenter(), kViewCubePixelScale);
+  const QPointF cursor(position);
+
+  // 1) 角点优先（热点半径 8px）；正视时前后顶点投影重合，取离相机更近者。
+  int corner = -1;
+  double best_corner_distance2 = 8.0 * 8.0 + 1e-9;
+  float best_corner_depth = -1e9f;
+  for (int i = 0; i < 8; ++i) {
+    if (!projected.vertex_visible[static_cast<std::size_t>(i)]) continue;
+    const QPointF delta = projected.points[static_cast<std::size_t>(i)] - cursor;
+    const double distance2 = QPointF::dotProduct(delta, delta);
+    if (distance2 > best_corner_distance2) continue;
+    const float depth = projected.depth[static_cast<std::size_t>(i)];
+    if (distance2 < best_corner_distance2 - 1e-6 ||
+        (std::abs(distance2 - best_corner_distance2) <= 1e-6 && depth > best_corner_depth)) {
+      best_corner_distance2 = distance2;
+      best_corner_depth = depth;
+      corner = i;
+    }
+  }
+  if (corner >= 0) {
+    return {ViewCubePart::Corner, corner};
+  }
+
+  // 2) 棱边：只检测可见棱，阈值 5.5px。
+  int edge_hit = -1;
+  double best_edge_distance2 = 5.5 * 5.5 + 1e-9;
+  float best_edge_depth = -1e9f;
+  for (int i = 0; i < 12; ++i) {
+    if (!projected.edge_visible[static_cast<std::size_t>(i)]) continue;
+    const auto& edge = cube.edges[static_cast<std::size_t>(i)];
+    const QPointF a = projected.points[static_cast<std::size_t>(edge.vertex_a)];
+    const QPointF b = projected.points[static_cast<std::size_t>(edge.vertex_b)];
+    const double distance2 = point_segment_distance2(cursor, a, b);
+    if (distance2 > best_edge_distance2) continue;
+    const float depth = (projected.depth[static_cast<std::size_t>(edge.vertex_a)] +
+                         projected.depth[static_cast<std::size_t>(edge.vertex_b)]) *
+                        0.5f;
+    if (distance2 < best_edge_distance2 - 1e-6 ||
+        (std::abs(distance2 - best_edge_distance2) <= 1e-6 && depth > best_edge_depth)) {
+      best_edge_distance2 = distance2;
+      best_edge_depth = depth;
+      edge_hit = i;
+    }
+  }
+  if (edge_hit >= 0) {
+    return {ViewCubePart::Edge, edge_hit};
+  }
+
+  // 3) 面：只选正对相机的可见面，重叠时取离相机更近的面。
+  int face_hit = -1;
+  float best_face_depth = -1e9f;
+  for (int i = 0; i < 6; ++i) {
+    if (!projected.face_visible[static_cast<std::size_t>(i)]) continue;
+    QPolygonF polygon;
+    for (int vertex : cube.faces[static_cast<std::size_t>(i)].corners) {
+      polygon << projected.points[static_cast<std::size_t>(vertex)];
+    }
+    if (!polygon.containsPoint(cursor, Qt::OddEvenFill)) continue;
+    const float depth = projected.face_depth[static_cast<std::size_t>(i)];
+    if (face_hit < 0 || depth > best_face_depth) {
+      face_hit = i;
+      best_face_depth = depth;
+    }
+  }
+  if (face_hit >= 0) {
+    return {ViewCubePart::Face, face_hit};
+  }
+  return {};
+}
+
+void Viewport::applyViewCubeHit(const ViewCubeHit& hit) {
+  const CubeGeometry& cube = cube_geometry();
+  if (hit.part == ViewCubePart::Face && hit.index >= 0 && hit.index < 6) {
+    static constexpr ViewPreset kFacePresets[6] = {
+        ViewPreset::Right, ViewPreset::Left, ViewPreset::Back,
+        ViewPreset::Front, ViewPreset::Top, ViewPreset::Bottom};
+    setViewPreset(kFacePresets[static_cast<std::size_t>(hit.index)]);
+    return;
+  }
+  if (hit.part == ViewCubePart::Edge && hit.index >= 0 && hit.index < 12) {
+    const auto& edge = cube.edges[static_cast<std::size_t>(hit.index)];
+    QVector3D direction = cube.faces[static_cast<std::size_t>(edge.face_a)].normal +
+                          cube.faces[static_cast<std::size_t>(edge.face_b)].normal;
+    if (direction.lengthSquared() < 1e-8f) return;
+    direction.normalize();
+    const QVector3D up_hint = std::abs(direction.z()) > 0.9f
+                                  ? QVector3D(0, direction.z() > 0.0f ? 1.0f : -1.0f, 0)
+                                  : QVector3D(0, 0, 1);
+    setViewDirection(direction, up_hint);
+    return;
+  }
+  if (hit.part == ViewCubePart::Corner && hit.index >= 0 && hit.index < 8) {
+    QVector3D direction = cube.vertices[static_cast<std::size_t>(hit.index)];
+    if (direction.lengthSquared() < 1e-8f) return;
+    direction.normalize();
+    const QVector3D up_hint = std::abs(direction.z()) > 0.9f
+                                  ? QVector3D(0, direction.z() > 0.0f ? 1.0f : -1.0f, 0)
+                                  : QVector3D(0, 0, 1);
+    setViewDirection(direction, up_hint);
+  }
 }
 
 QVector3D Viewport::groupColor(int group, bool selected) const {
@@ -826,29 +1131,90 @@ void Viewport::paintGL() {
     auto font = painter.font(); font.setPixelSize(16); painter.setFont(font);
     painter.drawText(rect(), Qt::AlignCenter, "从左侧工作流程导入几何，或打开已有网格");
   }
-  // 将三个世界基向量旋转至相机空间，按深度由远及近绘制。
-  struct Axis { QVector3D dir; QColor color; QString text; };
-  const auto view = viewMatrix();
-  std::array<Axis,3> axes{{{view.mapVector({1,0,0}), QColor("#bc3426"), "X"},
-                           {view.mapVector({0,1,0}), QColor("#138349"), "Y"},
-                           {view.mapVector({0,0,1}), QColor("#235ecd"), "Z"}}};
-  std::sort(axes.begin(), axes.end(), [](const auto& a, const auto& b){return a.dir.z()<b.dir.z();});
-  const QPointF origin(width()-57, height()-56);
-  auto font = painter.font(); font.setBold(true); font.setPixelSize(12); painter.setFont(font);
-  for (const auto& axis : axes) {
-    const QPointF d(axis.dir.x(), -axis.dir.y());
-    painter.setPen(QPen(axis.color,2.3,Qt::SolidLine,Qt::RoundCap));
-    painter.setBrush(axis.color);
-    if (QPointF::dotProduct(d,d) < .02) {
-      painter.drawEllipse(origin,3,3);
-      continue;
-    }
-    const QPointF n(-d.y(),d.x());
-    painter.drawLine(origin,origin+31*d);
-    painter.drawPolygon(QPolygonF{origin+33*d, origin+27*d+2*n, origin+27*d-2*n});
-    painter.drawText(origin + 43*d + QPointF(-4,4), axis.text);
+  // 右下角视角立方体（面/棱/角点可点击快速切换视角）。
+  paintViewCube(painter);
+}
+
+void Viewport::paintViewCube(QPainter& painter) const {
+  if (!view_cube_visible_ || width() < 150 || height() < 150) {
+    return;
   }
-  painter.setPen(Qt::white); painter.setBrush(QColor("#425a72")); painter.drawEllipse(origin,4,4);
+  const CubeGeometry& cube = cube_geometry();
+  const QPointF center = viewCubeCenter();
+  const ProjectedCube projected =
+      project_cube(viewMatrix(), center, kViewCubePixelScale);
+  painter.save();
+  painter.setRenderHint(QPainter::Antialiasing);
+  // 半透明底座让立方体在复杂模型背景上仍清晰可辨。
+  painter.setPen(QPen(QColor(90, 115, 140, 55), 1.0));
+  painter.setBrush(QColor(255, 255, 255, 58));
+  painter.drawRoundedRect(QRectF(center.x() - 51.0, center.y() - 51.0, 102.0, 102.0), 9.0, 9.0);
+
+  // 仅绘制朝向相机的可见面，按远近排序避免相邻面描边重叠。
+  std::vector<int> visible_faces;
+  for (int i = 0; i < 6; ++i) {
+    if (projected.face_visible[static_cast<std::size_t>(i)]) visible_faces.push_back(i);
+  }
+  std::sort(visible_faces.begin(), visible_faces.end(), [&](int left, int right) {
+    return projected.face_depth[static_cast<std::size_t>(left)] <
+           projected.face_depth[static_cast<std::size_t>(right)];
+  });
+  for (int index : visible_faces) {
+    const auto& face = cube.faces[static_cast<std::size_t>(index)];
+    QPolygonF polygon;
+    for (int vertex : face.corners) {
+      polygon << projected.points[static_cast<std::size_t>(vertex)];
+    }
+    const bool hovered =
+        cube_hover_.part == ViewCubePart::Face && cube_hover_.index == index;
+    painter.setBrush(hovered ? QColor(255, 178, 74, 240) : QColor(238, 244, 250, 238));
+    painter.setPen(QPen(hovered ? QColor("#c96a08") : QColor("#70839a"), 1.2));
+    painter.drawPolygon(polygon);
+  }
+
+  // 面文字：过度侧对屏幕的面不画字，避免文字挤在棱边附近。
+  QFont font = painter.font();
+  font.setPixelSize(11);
+  font.setBold(true);
+  painter.setFont(font);
+  for (int index : visible_faces) {
+    if (projected.face_facing[static_cast<std::size_t>(index)] < 0.22f) continue;
+    const auto& face = cube.faces[static_cast<std::size_t>(index)];
+    QPointF label_center;
+    for (int vertex : face.corners) {
+      label_center += projected.points[static_cast<std::size_t>(vertex)];
+    }
+    label_center /= 4.0;
+    const bool hovered =
+        cube_hover_.part == ViewCubePart::Face && cube_hover_.index == index;
+    painter.setPen(hovered ? QColor("#6d3500") : QColor("#2c4359"));
+    painter.drawText(QRectF(label_center.x() - 15.0, label_center.y() - 10.0, 30.0, 20.0),
+                     Qt::AlignCenter, QString::fromUtf8(face.label));
+  }
+
+  // 可见棱边：悬停时加粗高亮。
+  for (int i = 0; i < 12; ++i) {
+    if (!projected.edge_visible[static_cast<std::size_t>(i)]) continue;
+    const auto& edge = cube.edges[static_cast<std::size_t>(i)];
+    const bool hovered =
+        cube_hover_.part == ViewCubePart::Edge && cube_hover_.index == i;
+    painter.setPen(QPen(hovered ? QColor("#e87812") : QColor("#52677d"), hovered ? 3.2 : 1.2,
+                        Qt::SolidLine, Qt::RoundCap));
+    painter.drawLine(projected.points[static_cast<std::size_t>(edge.vertex_a)],
+                     projected.points[static_cast<std::size_t>(edge.vertex_b)]);
+  }
+
+  // 可见角点：常显小圆点提示可点，悬停放大高亮。
+  for (int i = 0; i < 8; ++i) {
+    if (!projected.vertex_visible[static_cast<std::size_t>(i)]) continue;
+    const bool hovered =
+        cube_hover_.part == ViewCubePart::Corner && cube_hover_.index == i;
+    const qreal radius = hovered ? 5.2 : 2.3;
+    painter.setPen(QPen(hovered ? QColor("#c25e00") : QColor("#61768c"), 1.0));
+    painter.setBrush(hovered ? QColor("#ffb347") : QColor(247, 250, 253, 235));
+    painter.drawEllipse(projected.points[static_cast<std::size_t>(i)], radius, radius);
+  }
+  painter.restore();
 }
 
 QVector3D Viewport::unproject(const QPoint& position, float depth) const {
@@ -1011,6 +1377,21 @@ std::vector<int> Viewport::groupsInRect(const QRect& rect) const {
 
 void Viewport::mousePressEvent(QMouseEvent* event) {
   press_mouse_ = last_mouse_ = event->pos();
+  cube_swallow_release_ = false;
+  if (event->button() == Qt::LeftButton) {
+    const ViewCubeHit hit = viewCubeHitTest(event->pos());
+    if (hit.part != ViewCubePart::None) {
+      // 命中视角立方体：记录按下项，未经拖动时在释放事件里执行视角切换。
+      cube_press_ = hit;
+      dragging_ = false;
+      moved_ = false;
+      drag_button_ = Qt::NoButton;
+      box_selecting_ = false;
+      box_additive_ = false;
+      return;
+    }
+  }
+  cube_press_ = {};
   dragging_ = true;
   moved_ = false;
   drag_button_ = event->button();
@@ -1023,8 +1404,51 @@ void Viewport::mousePressEvent(QMouseEvent* event) {
   }
 }
 
+void Viewport::mouseDoubleClickEvent(QMouseEvent* event) {
+  if (event->button() == Qt::LeftButton &&
+      viewCubeHitTest(event->pos()).part != ViewCubePart::None) {
+    // 双击视角立方体回到标准等轴测并适配窗口（ViewCube 的 Home 行为）。
+    cube_press_ = {};
+    cube_swallow_release_ = true;
+    dragging_ = false;
+    box_selecting_ = false;
+    box_additive_ = false;
+    setViewPreset(ViewPreset::Isometric);
+    fitView();
+    update();
+    return;
+  }
+  mousePressEvent(event);
+}
+
+void Viewport::leaveEvent(QEvent* event) {
+  if (cube_hover_.part != ViewCubePart::None) {
+    cube_hover_ = {};
+    update();
+  }
+  QOpenGLWidget::leaveEvent(event);
+}
+
 void Viewport::mouseReleaseEvent(QMouseEvent* event) {
   const QPoint position = event->pos();
+  if (cube_swallow_release_) {
+    cube_swallow_release_ = false;
+    cube_press_ = {};
+    dragging_ = false;
+    return;
+  }
+  if (cube_press_.part != ViewCubePart::None) {
+    const ViewCubeHit pressed = cube_press_;
+    cube_press_ = {};
+    dragging_ = false;
+    if (event->button() == Qt::LeftButton) {
+      const ViewCubeHit released = viewCubeHitTest(event->pos());
+      if (released == pressed) applyViewCubeHit(pressed);
+    }
+    cube_hover_ = viewCubeHitTest(event->pos());
+    update();
+    return;
+  }
   const bool was_box = box_selecting_;
   const bool was_moved = moved_;
   const bool additive = box_additive_;
@@ -1096,6 +1520,15 @@ void Viewport::mouseReleaseEvent(QMouseEvent* event) {
 
 void Viewport::mouseMoveEvent(QMouseEvent* event) {
   if (!dragging_) {
+    // 未按住鼠标时只更新视角立方体悬停高亮，不旋转模型。
+    const ViewCubeHit hover = viewCubeHitTest(event->pos());
+    if (!(hover == cube_hover_)) {
+      cube_hover_ = hover;
+      update();
+    }
+    return;
+  }
+  if (cube_press_.part != ViewCubePart::None) {
     return;
   }
   if (!moved_ && (event->pos() - press_mouse_).manhattanLength() < QApplication::startDragDistance()) return;

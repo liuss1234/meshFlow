@@ -264,6 +264,102 @@ int main(int argc, char** argv) {
   expect(!frame_view.pickAtPoint(QPoint(400, 300), &hole_group, &hole_entity),
          "center ray misses the hollow frame");
 
+  // —— 视角立方体（ViewCube）：面/棱/角点点击切换视角与双击回正 ——
+  Viewport cube_view;
+  cube_view.resize(800, 600);
+  const auto nearly = [](const QVector3D& left, const QVector3D& right,
+                         double tolerance = 1e-4) {
+    return (left - right).length() < tolerance;
+  };
+  cube_view.setViewPreset(Viewport::ViewPreset::Back);
+  expect(nearly(cube_view.viewDirection(), {0, 1, 0}), "back preset looks from +Y");
+  cube_view.setViewPreset(Viewport::ViewPreset::Left);
+  expect(nearly(cube_view.viewDirection(), {-1, 0, 0}), "left preset looks from -X");
+  cube_view.setViewPreset(Viewport::ViewPreset::Bottom);
+  expect(nearly(cube_view.viewDirection(), {0, 0, -1}) &&
+             nearly(cube_view.viewUp(), {0, -1, 0}),
+         "bottom preset looks from -Z with up -Y");
+
+  cube_view.setViewPreset(Viewport::ViewPreset::Isometric);
+  const QVector3D isometric_direction = cube_view.viewDirection();
+  expect(cube_view.viewCubeHitTest(QPoint(10, 10)).part == Viewport::ViewCubePart::None,
+         "clicks far from the view cube are not cube hits");
+  for (int face : {0, 2, 4}) {
+    const QPointF anchor = cube_view.viewCubeAnchor(Viewport::ViewCubePart::Face, face);
+    const auto hit = cube_view.viewCubeHitTest(anchor.toPoint());
+    expect(hit.part == Viewport::ViewCubePart::Face && hit.index == face,
+           "view cube face anchor hits the expected visible face");
+  }
+  // 点击 +Y 面应回正到后视图。
+  const QPointF face_position = cube_view.viewCubeAnchor(Viewport::ViewCubePart::Face, 2);
+  QMouseEvent face_press(QEvent::MouseButtonPress, face_position, face_position,
+                         Qt::LeftButton, Qt::LeftButton, Qt::NoModifier);
+  QApplication::sendEvent(&cube_view, &face_press);
+  QMouseEvent face_release(QEvent::MouseButtonRelease, face_position, face_position,
+                           Qt::LeftButton, Qt::NoButton, Qt::NoModifier);
+  QApplication::sendEvent(&cube_view, &face_release);
+  expect(nearly(cube_view.viewDirection(), {0, 1, 0}),
+         "clicking a view cube face snaps to that orthographic view");
+
+  // 点击 +X/+Y 之间的棱边索引 0，应切到两面斜视方向 (1,1,0)。
+  cube_view.setViewPreset(Viewport::ViewPreset::Isometric);
+  const QPointF edge_position = cube_view.viewCubeAnchor(Viewport::ViewCubePart::Edge, 0);
+  const auto edge_hit = cube_view.viewCubeHitTest(edge_position.toPoint());
+  expect(edge_hit.part == Viewport::ViewCubePart::Edge && edge_hit.index == 0,
+         "view cube edge anchor hits the expected edge");
+  QMouseEvent edge_press(QEvent::MouseButtonPress, edge_position, edge_position,
+                         Qt::LeftButton, Qt::LeftButton, Qt::NoModifier);
+  QApplication::sendEvent(&cube_view, &edge_press);
+  QMouseEvent edge_release(QEvent::MouseButtonRelease, edge_position, edge_position,
+                           Qt::LeftButton, Qt::NoButton, Qt::NoModifier);
+  QApplication::sendEvent(&cube_view, &edge_release);
+  expect(nearly(cube_view.viewDirection(), QVector3D(1, 1, 0).normalized()),
+         "clicking a view cube edge snaps to the adjacent two-face diagonal view");
+
+  // 点击角点 (+,+,+) 切到三面等轴测斜视，且 up 与视线正交。
+  cube_view.setViewPreset(Viewport::ViewPreset::Isometric);
+  const QPointF corner_position = cube_view.viewCubeAnchor(Viewport::ViewCubePart::Corner, 7);
+  const auto corner_hit = cube_view.viewCubeHitTest(corner_position.toPoint());
+  expect(corner_hit.part == Viewport::ViewCubePart::Corner && corner_hit.index == 7,
+         "view cube corner anchor hits the expected corner");
+  QMouseEvent corner_press(QEvent::MouseButtonPress, corner_position, corner_position,
+                           Qt::LeftButton, Qt::LeftButton, Qt::NoModifier);
+  QApplication::sendEvent(&cube_view, &corner_press);
+  QMouseEvent corner_release(QEvent::MouseButtonRelease, corner_position, corner_position,
+                             Qt::LeftButton, Qt::NoButton, Qt::NoModifier);
+  QApplication::sendEvent(&cube_view, &corner_release);
+  expect(nearly(cube_view.viewDirection(), QVector3D(1, 1, 1).normalized()),
+         "clicking a view cube corner snaps to the corner diagonal view");
+  expect(std::abs(QVector3D::dotProduct(cube_view.viewDirection(), cube_view.viewUp())) < 1e-4 &&
+             std::abs(cube_view.viewUp().length() - 1.0f) < 1e-4,
+         "diagonal view keeps a normalized orthogonal up vector");
+
+  // 双击视角立方体回到等轴测标准视角。
+  cube_view.setViewPreset(Viewport::ViewPreset::Front);
+  const QPointF double_click_position =
+      cube_view.viewCubeAnchor(Viewport::ViewCubePart::Face, 3);
+  QMouseEvent double_click(QEvent::MouseButtonDblClick, double_click_position,
+                           double_click_position, Qt::LeftButton, Qt::LeftButton,
+                           Qt::NoModifier);
+  QApplication::sendEvent(&cube_view, &double_click);
+  QMouseEvent double_release(QEvent::MouseButtonRelease, double_click_position,
+                             double_click_position, Qt::LeftButton, Qt::NoButton,
+                             Qt::NoModifier);
+  QApplication::sendEvent(&cube_view, &double_release);
+  expect(nearly(cube_view.viewDirection(), isometric_direction),
+         "double-clicking the view cube restores the isometric view");
+
+  // 任意方向设置与隐藏开关。
+  cube_view.setViewDirection({1, -1, 0});
+  expect(nearly(cube_view.viewDirection(), QVector3D(1, -1, 0).normalized()) &&
+             std::abs(QVector3D::dotProduct(cube_view.viewDirection(), cube_view.viewUp())) < 1e-4,
+         "setViewDirection aligns view and keeps orthogonal up");
+  cube_view.setViewCubeVisible(false);
+  const QPointF hidden_anchor = cube_view.viewCubeAnchor(Viewport::ViewCubePart::Face, 3);
+  expect(cube_view.viewCubeHitTest(hidden_anchor.toPoint()).part == Viewport::ViewCubePart::None,
+         "hidden view cube ignores pointer hits");
+  cube_view.setViewCubeVisible(true);
+
   if (failures != 0) {
     std::cerr << failures << " GUI pick check(s) failed\n";
     return EXIT_FAILURE;

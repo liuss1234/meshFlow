@@ -797,8 +797,10 @@ void MainWindow::buildUi() {
   progress_->setTextVisible(false);
   progress_->setVisible(false);
   statusBar()->addPermanentWidget(progress_);
-  statusBar()->addPermanentWidget(new QLabel(
-      "  左键旋转 / 单击选面 / Ctrl 框选 / Shift 追加     右键隐藏·重命名     中键或右键拖动平移     滚轮缩放   "));
+  auto* hint = new QLabel(
+      "  左键旋转 / 单击选面 / Ctrl 框选 / Shift 追加     右键隐藏·重命名     视角方块点击面/棱/角切换 · 双击回正     中键或右键拖动平移     滚轮缩放   ");
+  hint->setToolTip("右下角视角立方体：点击面切换到正视图，点击棱边切换到相邻面斜视，点击角点切换到三面斜视，双击回到等轴测并适配窗口");
+  statusBar()->addPermanentWidget(hint);
   setBusy(false, "就绪");
   appendLog("水密几何工作流程已就绪。导入 CAD 开始划分，或打开已有网格。 ");
 }

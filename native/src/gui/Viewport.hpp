@@ -3,6 +3,7 @@
 #include <QOpenGLFunctions>
 #include <QOpenGLWidget>
 #include <QPoint>
+#include <QPointF>
 #include <QRect>
 #include <QString>
 #include <QVector3D>
@@ -16,6 +17,7 @@
 class QOpenGLShaderProgram;
 class QOpenGLBuffer;
 class QOpenGLVertexArrayObject;
+class QPainter;
 class QRubberBand;
 
 // 视口内容：三角形 soup + 可选边界环线。group 用于 patch/CAD 面高亮，
@@ -66,8 +68,25 @@ class Viewport : public QOpenGLWidget, protected QOpenGLFunctions {
   // 按屏幕矩形框选可见分组（CAD 面/Patch），用于框选与批量命名。
   std::vector<int> groupsInRect(const QRect& rect) const;
 
-  enum class ViewPreset { Isometric, Front, Right, Top };
+  enum class ViewPreset { Isometric, Front, Back, Left, Right, Top, Bottom };
   void setViewPreset(ViewPreset preset);
+  // 由“目标→相机”方向向量设置视角（用于 ViewCube 的棱边/角点斜视图）。
+  void setViewDirection(const QVector3D& direction,
+                        const QVector3D& up_hint = QVector3D(0, 0, 1));
+  QVector3D viewDirection() const { return -forwardDirection(); }
+  QVector3D viewUp() const { return up_.normalized(); }
+
+  // 视角立方体（类似 Pointwise/SolidWorks 的 ViewCube）：面/棱/角点均可点击切换视角。
+  void setViewCubeVisible(bool visible);
+  bool viewCubeVisible() const { return view_cube_visible_; }
+  enum class ViewCubePart { None, Face, Edge, Corner };
+  struct ViewCubeHit {
+    ViewCubePart part = ViewCubePart::None;
+    int index = -1;
+    bool operator==(const ViewCubeHit&) const = default;
+  };
+  ViewCubeHit viewCubeHitTest(const QPoint& position) const;
+  QPointF viewCubeAnchor(ViewCubePart part, int index) const;
 
   // 供单元测试与外部复用的拾取入口（不依赖 GL 初始化）。
   bool pickAtPoint(const QPoint& position, int* group, int* entity) const {
@@ -89,7 +108,9 @@ class Viewport : public QOpenGLWidget, protected QOpenGLFunctions {
   void paintGL() override;
   void mousePressEvent(QMouseEvent* event) override;
   void mouseReleaseEvent(QMouseEvent* event) override;
+  void mouseDoubleClickEvent(QMouseEvent* event) override;
   void mouseMoveEvent(QMouseEvent* event) override;
+  void leaveEvent(QEvent* event) override;
   void wheelEvent(QWheelEvent* event) override;
 
  private:
@@ -130,6 +151,9 @@ class Viewport : public QOpenGLWidget, protected QOpenGLFunctions {
   QVector3D groupColor(int group, bool selected) const;
   bool pickAt(const QPoint& position, int* group, int* entity) const;
   QVector3D unproject(const QPoint& position, float depth) const;
+  void paintViewCube(QPainter& painter) const;
+  QPointF viewCubeCenter() const;
+  void applyViewCubeHit(const ViewCubeHit& hit);
 
   ViewportContent content_;
   QVector3D scene_center_{0, 0, 0};
@@ -166,6 +190,10 @@ class Viewport : public QOpenGLWidget, protected QOpenGLFunctions {
   QRubberBand* rubber_band_ = nullptr;
   bool box_selecting_ = false;
   bool box_additive_ = false;
+  bool view_cube_visible_ = true;
+  ViewCubeHit cube_hover_;
+  ViewCubeHit cube_press_;
+  bool cube_swallow_release_ = false;
 
   QVector3D target_{0, 0, 0};
   QVector3D up_{0, 0, 1};
