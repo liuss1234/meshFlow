@@ -562,6 +562,17 @@ bool GeometryModel::write_brep(const std::filesystem::path& path) const {
   return static_cast<bool>(out.flush());
 }
 
+bool GeometryModel::attach_brep_shape(const std::filesystem::path& path) {
+  try {
+    TopoDS_Shape loaded = read_brep(path);
+    if (loaded.IsNull()) return false;
+    shape = std::make_shared<GeometryShape>(loaded);
+    return true;
+  } catch (const std::exception&) {
+    return false;
+  }
+}
+
 GeometryModel load_geometry(const std::filesystem::path& path, const std::string& units,
                             int solid_id, const std::vector<int>& bounded_faces) {
   if (!std::filesystem::exists(path)) {

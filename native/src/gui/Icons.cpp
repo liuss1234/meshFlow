@@ -4,7 +4,15 @@
 #include <QPainterPath>
 #include <QPixmap>
 
+#include <array>
+
 QIcon toolIcon(Tool tool) {
+  // 图标按工具类型缓存：大模型树有数万面节点，逐项重绘 72×72 图标会冻结界面数秒。
+  static std::array<QIcon, static_cast<std::size_t>(Tool::Solid) + 1> cache;
+  const std::size_t index = static_cast<std::size_t>(tool);
+  if (index < cache.size() && !cache[index].isNull()) {
+    return cache[index];
+  }
   QPixmap image(72, 72);
   image.fill(Qt::transparent);
   QPainter p(&image);
@@ -68,5 +76,9 @@ QIcon toolIcon(Tool tool) {
       break;
   }
   p.end();
-  return QIcon(image);
+  QIcon icon(image);
+  if (index < cache.size()) {
+    cache[index] = icon;
+  }
+  return icon;
 }

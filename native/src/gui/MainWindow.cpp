@@ -71,6 +71,7 @@
 #include "meshflow/checks.hpp"
 #include "meshflow/export.hpp"
 #include "meshflow/geometry.hpp"
+#include "meshflow/geometry_cache.hpp"
 #include "meshflow/multi_region.hpp"
 #include "meshflow/polymesh.hpp"
 
@@ -797,6 +798,20 @@ void MainWindow::buildUi() {
   progress_->setTextVisible(false);
   progress_->setVisible(false);
   statusBar()->addPermanentWidget(progress_);
+  busy_elapsed_ = new QLabel;
+  busy_elapsed_->setObjectName("busyElapsed");
+  busy_elapsed_->setStyleSheet("color:#486579; padding:0 6px;");
+  busy_elapsed_->setVisible(false);
+  statusBar()->addPermanentWidget(busy_elapsed_);
+  busy_timer_ = new QTimer(this);
+  busy_timer_->setInterval(500);
+  connect(busy_timer_, &QTimer::timeout, this, [this] {
+    if (!running_ || busy_elapsed_ == nullptr) return;
+    const qint64 seconds = busy_clock_.elapsed() / 1000;
+    busy_elapsed_->setText(QString("已用 %1:%2")
+                               .arg(seconds / 60, 2, 10, QChar('0'))
+                               .arg(seconds % 60, 2, 10, QChar('0')));
+  });
   auto* hint = new QLabel(
       "  左键旋转 / 单击选面 / Ctrl 框选 / Shift 追加     右键隐藏·重命名     视角方块点击面/棱/角切换 · 双击回正     中键或右键拖动平移     滚轮缩放   ");
   hint->setToolTip("右下角视角立方体：点击面切换到正视图，点击棱边切换到相邻面斜视，点击角点切换到三面斜视，双击回到等轴测并适配窗口");
@@ -821,6 +836,20 @@ void MainWindow::setBusy(bool busy, const QString& status) {
   mesh_views_->setEnabled(!busy);
   zone_picker_->setEnabled(!busy);
   progress_->setVisible(busy);
+  if (busy_elapsed_ != nullptr) {
+    busy_elapsed_->setVisible(busy);
+    if (busy) {
+      busy_clock_.restart();
+      busy_elapsed_->setText("已用 0:00");
+    }
+  }
+  if (busy_timer_ != nullptr) {
+    if (busy) {
+      if (!busy_timer_->isActive()) busy_timer_->start();
+    } else {
+      busy_timer_->stop();
+    }
+  }
   statusBar()->showMessage(status);
   if (busy) { bottom_tabs_->setCurrentWidget(log_); appendLog(status); }
 }
@@ -1584,7 +1613,7 @@ void MainWindow::setZones(Zones zones) {
 }
 
 void MainWindow::displayMesh(meshflow::PolyMesh mesh, const fs::path& path, bool guided) {
-  if (!guided) { current_geometry_.reset(); cad_ = {}; surface_ = {}; surface_diagnostics_.reset(); }
+  if (!guided) { current_geometry_.reset(); cad_ = {}; surface_ = {}; surface_diagnostics_.reset(); cached_brep_path_.clear(); }
   current_mesh_directory_ = path;
   std::string title = meshflow::utf8(path.filename());
   if (title == "polyMesh") {
@@ -1729,21 +1758,116 @@ bool MainWindow::importRegion(const QString& path,int solid,const std::vector<in
         appendLog(message);
       }, Qt::QueuedConnection);
     };
-    notify("正在读取几何（大型模型启用快速导入，可能需要稍候）…");
-    auto model = meshflow::load_geometry(nativePath(file),units,solid,bounded);
+    // 大型 STEP 首次解析需数十秒且预览三角化需数秒；成功导入后按内容 SHA256
+    // 缓存 BREP 形状与“面元数据+预览三角化”二进制预览，再次导入可近即时打开。
+    const bool step_file = file.endsWith(".stp", Qt::CaseInsensitive) ||
+                           file.endsWith(".step", Qt::CaseInsensitive);
+    const bool cacheable = step_file && bytes > 8LL * 1024 * 1024 && solid == 0 &&
+                           bounded.empty() && !sourceHash.isEmpty();
+    fs::path cache_brep, cache_preview;
+    if (cacheable) {
+      const auto cache_root = QStandardPaths::writableLocation(QStandardPaths::CacheLocation);
+      if (!cache_root.isEmpty()) {
+        std::error_code dir_error;
+        const fs::path dir = nativePath(cache_root) / "geometry";
+        fs::create_directories(dir, dir_error);
+        if (!dir_error) {
+          cache_brep = dir / (sourceHash.toStdString() + ".brep");
+          cache_preview = dir / (sourceHash.toStdString() + ".mfc");
+        }
+      }
+    }
+    meshflow::GeometryModel model;
+    meshflow::TessellatedGeometry tessellation;
+    QString cache_brep_path;
+    bool cache_hit = false;
+    bool preview_cache_ready = false;
+    // 1) 完整预览缓存命中：直接恢复面元数据与预览三角化，跳过 STEP/BREP 解析。
+    if (!cache_preview.empty()) {
+      std::error_code exists_error;
+      if (fs::is_regular_file(cache_brep, exists_error) &&
+          fs::is_regular_file(cache_preview, exists_error)) {
+        meshflow::GeometryModel cached_model;
+        meshflow::TessellatedGeometry cached_tessellation;
+        if (meshflow::read_geometry_cache(cache_preview, &cached_model, &cached_tessellation) &&
+            !cached_model.faces.empty() && !cached_tessellation.triangles.empty()) {
+          cached_model.source = meshflow::utf8(nativePath(file));
+          model = std::move(cached_model);
+          tessellation = std::move(cached_tessellation);
+          cache_hit = true;
+          preview_cache_ready = true;
+          cache_brep_path = QString::fromStdString(cache_brep.string());
+        } else {
+          std::error_code remove_error;
+          fs::remove(cache_preview, remove_error);
+        }
+      }
+    }
+    // 2) 仅存在旧版 BREP 缓存时回退到 BREP 读取（随后补写预览缓存）。
+    if (!cache_hit && !cache_brep.empty()) {
+      std::error_code exists_error;
+      if (fs::is_regular_file(cache_brep, exists_error)) {
+        try {
+          auto cached = meshflow::load_geometry(cache_brep, "mm");
+          if (!cached.faces.empty()) {
+            cached.source = meshflow::utf8(nativePath(file));
+            model = std::move(cached);
+            cache_hit = true;
+            cache_brep_path = QString::fromStdString(cache_brep.string());
+          }
+        } catch (...) {
+          std::error_code remove_error;
+          fs::remove(cache_brep, remove_error);
+        }
+      }
+    }
+    if (cache_hit) {
+      notify(tessellation.triangles.empty()
+                 ? "已命中本地 BREP 缓存，跳过 STEP 解析，正在生成交互预览…"
+                 : "已命中本地预览缓存，跳过 STEP 解析（首次导入会自动建立缓存）…");
+    } else {
+      notify("正在读取几何（大型模型快速导入，期间界面可正常操作，可能需要稍候）…");
+      model = meshflow::load_geometry(nativePath(file),units,solid,bounded);
+      if (!cache_brep.empty()) {
+        const fs::path temp_brep = cache_brep.string() + ".tmp";
+        if (model.write_brep(temp_brep)) {
+          std::error_code rename_error;
+          fs::rename(temp_brep, cache_brep, rename_error);
+          if (rename_error) {
+            std::error_code remove_error;
+            fs::remove(temp_brep, remove_error);
+          } else {
+            cache_brep_path = QString::fromStdString(cache_brep.string());
+          }
+        }
+      }
+    }
     notify(QString("几何读取完成：%1 个面，正在生成交互预览三角片…").arg(model.faces.size()));
     const QFileInfo after(file);
     if (stamp!=after.lastModified() || bytes!=after.size())
       throw std::runtime_error("导入期间文件发生变化，请重新导入。");
     if (!expectedLayout.isEmpty() && expectedLayout!=cad_hint::layout(model))
       throw std::runtime_error("该实体的面序或周期面与已验证配置不符。请重新导入，关闭周期面配置并手动核对。");
-    auto tessellation = meshflow::tessellate_geometry(model);
+    if (tessellation.triangles.empty()) tessellation = meshflow::tessellate_geometry(model);
     if (tessellation.triangles.empty()) throw std::runtime_error("几何中没有可显示的面");
+    if (!cache_preview.empty() && !preview_cache_ready) {
+      // 写入/补写“元数据+预览”缓存（原子替换，损坏时下次自动重建）。
+      const fs::path temp_preview = cache_preview.string() + ".tmp";
+      if (meshflow::write_geometry_cache(temp_preview, model, tessellation)) {
+        std::error_code rename_error;
+        fs::rename(temp_preview, cache_preview, rename_error);
+        if (rename_error) {
+          std::error_code remove_error;
+          fs::remove(temp_preview, remove_error);
+        }
+      }
+    }
     if (model.faces.size() > 4000)
       notify(QString("大型模型：已启用快速导入与自适应预览（%1 面 / %2 三角片）")
                  .arg(model.faces.size()).arg(tessellation.triangles.size()));
     const auto hints=model.promoted_shells>1 && !solid ? cad_hint::read(model,sourceHash) : cad_hint::Regions{};
-    return [this, sourceHash, hints, model = std::move(model), tessellation = std::move(tessellation)]() mutable {
+    return [this, sourceHash, hints, cache_brep_path, model = std::move(model),
+            tessellation = std::move(tessellation)]() mutable {
       if (model.solids.size()>1 && !model.selected_solid) {
         QDialog dialog(this); dialog.setWindowTitle("导入多实体几何");
         dialog.setObjectName("regionPicker");
@@ -1838,6 +1962,7 @@ bool MainWindow::importRegion(const QString& path,int solid,const std::vector<in
       cad_ = std::move(tessellation);
       surface_ = {};
       surface_diagnostics_.reset();
+      cached_brep_path_ = cache_brep_path;
       showGeometry(false);
       workflow_->imported(*current_geometry_,sourceHash);
       side_->setCurrentIndex(0);
@@ -1848,7 +1973,14 @@ bool MainWindow::importRegion(const QString& path,int solid,const std::vector<in
 
 void MainWindow::generateSurface(const QString& recipe) {
   if (running_ || !current_geometry_) return;
-  background("正在生成面网格…", [this, recipe, model = *current_geometry_] {
+  background("正在生成面网格…", [this, recipe, brep_path = cached_brep_path_,
+                                 model = *current_geometry_]() mutable {
+    // 预览缓存命中时 GeometryModel.shape 为空；进入面网格生成前按需从 BREP 恢复实体。
+    if (!model.shape) {
+      if (brep_path.isEmpty() || !model.attach_brep_shape(nativePath(brep_path))) {
+        throw std::runtime_error("几何实体缓存缺失或损坏，请重新导入模型");
+      }
+    }
     auto surface = meshflow::generate_surface_mesh(model, meshflow::parse_recipe(recipe.toStdString()));
     auto diagnostics = meshflow::diagnose_surface(surface);
     return [this, surface = std::move(surface), diagnostics = std::move(diagnostics)]() mutable {

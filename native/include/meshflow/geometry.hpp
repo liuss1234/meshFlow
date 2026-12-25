@@ -48,6 +48,8 @@ struct GeometryModel {
   const FaceRecord* face_by_id(int id) const;
   // 把形状按 OCCT BREP 写出（供 gmsh 导入），返回是否成功。
   bool write_brep(const std::filesystem::path& path) const;
+  // 从缓存 BREP 按需恢复 OCCT 形状（几何预览缓存命中时 shape 为空，不重复解析 STEP）。
+  bool attach_brep_shape(const std::filesystem::path& path);
 };
 
 // STEP 采用 OCCT 默认系统单位（毫米），BREP 采用 recipe 声明的单位。

@@ -78,6 +78,7 @@ class Workflow : public QWidget {
   QCheckBox *remember_{};
   QWidget* face_tools_{};
   void refreshWalls();
+  int boundaryType(int row) const;
   std::vector<int> layerFaces() const;
   QComboBox *layers_{}, *grow_{}, *height_mode_{}, *collision_{};
   QSpinBox *layer_count_{}, *min_layers_{};

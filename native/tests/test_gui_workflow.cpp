@@ -587,6 +587,28 @@ int main(int argc, char** argv) {
     require(workflow->currentStep()==Workflow::Export,"one-click workflow did not reach export");
     require(tasks->topLevelItem(Workflow::Quality)->text(2)=="已完成","one-click workflow skipped quality check");
     require(window.findChild<QLabel*>("taskNotice")->text().contains("自动完成"),"missing one-click completion notice");
+    // 大面数模型：边界表不得为每行创建常驻 QComboBox（否则万级面导入会冻结数十秒）。
+    meshflow::GeometryModel big;
+    big.source = "big.stp";
+    big.unit_name = "MM";
+    big.length_unit = 0.001;
+    big.faces.reserve(1001);
+    for (int id = 1; id <= 1001; ++id) {
+      meshflow::FaceRecord face;
+      face.id = id;
+      face.name = "face_" + std::to_string(id);
+      face.surface_type = "plane";
+      face.area = 1.0;
+      face.centroid = {0.0, 0.0, 0.0};
+      face.bbox = {0.0, 0.0, 0.0, 1.0, 1.0, 1.0};
+      big.faces.push_back(std::move(face));
+    }
+    workflow->imported(big, {});
+    require(bounds->rowCount() == 1001, "large model boundary table rows missing");
+    require(bounds->cellWidget(0, 1) == nullptr,
+            "large model must not create a QComboBox for every boundary row");
+    require(bounds->item(0, 1) != nullptr && bounds->item(0, 1)->text() == QString::fromUtf8("壁面"),
+            "large model boundary defaults to lightweight wall item");
     std::cout << "guided mesh workflow passed\n";
     return 0;
   } catch (const std::exception& e) {

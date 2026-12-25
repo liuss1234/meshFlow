@@ -27,6 +27,7 @@ add_library(meshflow_core
   src/polymesh.cpp
   src/recipe.cpp
   src/geometry.cpp
+  src/geometry_cache.cpp
   src/surface_check.cpp
   src/meshing.cpp
   src/polyhedral.cpp

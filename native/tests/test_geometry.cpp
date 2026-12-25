@@ -17,6 +17,7 @@
 #include <gp_Pnt.hxx>
 
 #include "meshflow/geometry.hpp"
+#include "meshflow/geometry_cache.hpp"
 #include "meshflow/checks.hpp"
 #include "meshflow/meshing.hpp"
 #include "meshflow/multi_region.hpp"
@@ -569,6 +570,45 @@ void test_gmsh_hex_meshes() {
   std::filesystem::remove_all(directory);
 }
 
+void test_geometry_cache() {
+  const std::filesystem::path directory =
+      std::filesystem::temp_directory_path() / "meshflow_native_geometry_cache";
+  std::filesystem::remove_all(directory);
+  std::filesystem::create_directories(directory);
+  const std::filesystem::path brep = directory / "box.brep";
+  BRepTools::Write(BRepPrimAPI_MakeBox(10, 10, 10).Shape(), brep.string().c_str());
+  const auto model = meshflow::load_geometry(brep, "mm");
+  const auto tessellation = meshflow::tessellate_geometry(model);
+  const std::filesystem::path cache = directory / "box.mfc";
+  expect(meshflow::write_geometry_cache(cache, model, tessellation),
+         "geometry cache: write metadata+tessellation");
+  meshflow::GeometryModel cached_model;
+  meshflow::TessellatedGeometry cached_tessellation;
+  expect(meshflow::read_geometry_cache(cache, &cached_model, &cached_tessellation),
+         "geometry cache: read metadata+tessellation");
+  expect(cached_model.faces.size() == model.faces.size() &&
+             cached_model.solids.size() == model.solids.size() &&
+             cached_tessellation.triangles.size() == tessellation.triangles.size() &&
+             cached_tessellation.vertices.size() == tessellation.vertices.size() &&
+             cached_model.shape == nullptr,
+         "geometry cache: metadata and tessellation counts restored");
+  expect(!cached_model.faces.empty() && cached_model.faces[0].name == model.faces[0].name &&
+             cached_model.faces[0].digest == model.faces[0].digest &&
+             cached_model.unit_name == model.unit_name,
+         "geometry cache: face fields restored");
+  expect(cached_model.attach_brep_shape(brep) && cached_model.shape != nullptr &&
+             meshflow::tessellate_geometry(cached_model).triangles.size() ==
+                 tessellation.triangles.size(),
+         "geometry cache: lazy BREP shape attach restores meshing input");
+  {
+    std::ofstream bad(cache, std::ios::binary | std::ios::trunc);
+    bad << "broken";
+  }
+  expect(!meshflow::read_geometry_cache(cache, &cached_model, &cached_tessellation),
+         "geometry cache: corrupt cache rejected");
+  std::filesystem::remove_all(directory);
+}
+
 void test_multi_region_plan() {
   const std::filesystem::path directory =
       std::filesystem::temp_directory_path() / "meshflow_native_multi_region";
@@ -658,6 +698,7 @@ int main() {
   test_gmsh_dual_engine();
   test_gmsh_dual_boundary_layer();
   test_gmsh_hex_meshes();
+  test_geometry_cache();
   test_multi_region_plan();
   if (failures != 0) {
     std::cerr << failures << " check(s) failed\n";

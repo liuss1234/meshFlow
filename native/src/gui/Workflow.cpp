@@ -24,6 +24,7 @@
 #include <QListWidget>
 #include <QSpinBox>
 #include <QPainter>
+#include <QStyledItemDelegate>
 #include <QPushButton>
 #include <QScrollArea>
 #include <QSignalBlocker>
@@ -45,6 +46,35 @@ const Tool icons[]{Tool::Import, Tool::Size, Tool::Surface, Tool::Cube, Tool::Bo
                    Tool::Solid, Tool::Layers, Tool::Mesh, Tool::Check, Tool::Save};
 const QStringList codes{"wall", "inflow", "outflow", "symmetry", "farfield", "generic"};
 const QStringList labels{"壁面", "入口", "出口", "对称面", "远场", "普通边界"};
+
+// 大模型边界类型列使用延迟创建的编辑委托，避免为数万行各建一个 QComboBox
+// （实测 2.4 万行每行一个 QComboBox 会占用约 29 秒 UI 线程）。
+class BoundaryTypeDelegate final : public QStyledItemDelegate {
+ public:
+  using QStyledItemDelegate::QStyledItemDelegate;
+  QWidget* createEditor(QWidget* parent, const QStyleOptionViewItem&,
+                        const QModelIndex&) const override {
+    auto* combo = new QComboBox(parent);
+    combo->addItems(labels);
+    return combo;
+  }
+  void setEditorData(QWidget* editor, const QModelIndex& index) const override {
+    auto* combo = static_cast<QComboBox*>(editor);
+    combo->setCurrentIndex(std::clamp(index.data(Qt::UserRole).toInt(), 0, combo->count() - 1));
+  }
+  void setModelData(QWidget* editor, QAbstractItemModel* model,
+                    const QModelIndex& index) const override {
+    auto* combo = static_cast<QComboBox*>(editor);
+    const int type = std::clamp(combo->currentIndex(), 0, static_cast<int>(labels.size()) - 1);
+    model->setData(index, labels.value(type), Qt::DisplayRole);
+    model->setData(index, type, Qt::UserRole);
+    model->setData(index, "双击选择边界类型", Qt::ToolTipRole);
+  }
+  void updateEditorGeometry(QWidget* editor, const QStyleOptionViewItem& option,
+                            const QModelIndex&) const override {
+    editor->setGeometry(option.rect);
+  }
+};
 
 QLabel* note(const QString& text) {
   auto* label = new QLabel(text);
@@ -309,6 +339,7 @@ Workflow::Workflow(QWidget* parent) : QWidget(parent) {
   form = page();
   form->addRow(note("单击图形中的面定位边界。边界类型和面编号写入命名选择，保留各自 Patch。"));
   boundaries_ = faceTable("boundaryTypes", "边界类型");
+  boundaries_->setItemDelegateForColumn(1, new BoundaryTypeDelegate(boundaries_));
   form->addRow(boundaries_);
   for (auto* table : {sizing_, boundaries_}) {
     connect(table, &QTableWidget::currentCellChanged, this, [this](int row, int, int, int) {
@@ -755,8 +786,13 @@ void Workflow::imported(const meshflow::GeometryModel& model,const QString& sour
   min_layers_->setValue(2); gap_factor_->setValue(1);
   height_->setSuffix(" " + model_units_); volume_layers_->hide();
   sizing_->horizontalHeaderItem(1)->setText("目标尺寸 (" + units() + ")");
+  // 大模型（万级面）边界表不再为每行创建常驻 QComboBox，改用可编辑文本项 +
+  // BoundaryTypeDelegate（双击时才创建下拉框），把导入末尾 UI 阻塞从约 29 秒降到毫秒级。
+  const bool light_boundaries = model.faces.size() > 1000;
   for (auto* table : {sizing_, boundaries_}) {
     const QSignalBlocker guard(table);
+    const bool updates = table->updatesEnabled();
+    if (updates) table->setUpdatesEnabled(false);
     table->setRowCount(0);
     table->setRowCount(static_cast<int>(model.faces.size()));
     int row = 0;
@@ -769,15 +805,24 @@ void Workflow::imported(const meshflow::GeometryModel& model,const QString& sour
                           .arg(face.area,0,'g',6).arg(units()));
       table->setItem(row, 0, name);
       if (table == boundaries_) {
-        auto* bc = new QComboBox;
-        bc->addItems(labels);
-        table->setCellWidget(row, 1, bc);
-        connect(bc, &QComboBox::activated, this, [this, row]{ boundaries_->selectRow(row); });
+        if (light_boundaries) {
+          auto* type = new QTableWidgetItem(labels.value(0));
+          type->setData(Qt::UserRole, 0);
+          type->setFlags(Qt::ItemIsSelectable | Qt::ItemIsEnabled | Qt::ItemIsEditable);
+          type->setToolTip("双击选择边界类型");
+          table->setItem(row, 1, type);
+        } else {
+          auto* bc = new QComboBox;
+          bc->addItems(labels);
+          table->setCellWidget(row, 1, bc);
+          connect(bc, &QComboBox::activated, this, [this, row]{ boundaries_->selectRow(row); });
+        }
       } else {
         table->setItem(row, 1, new QTableWidgetItem);
       }
       ++row;
     }
+    if (updates) table->setUpdatesEnabled(true);
   }
   initSizing(model,sourceHash);
   height_->setSingleStep(std::max(1e-7,maximum_->value()/100));
@@ -930,7 +975,7 @@ QString Workflow::recipeText() const {
     const int id = sizing_->item(row,0)->data(Qt::UserRole).toInt();
     const QString text = sizing_->item(row,1)->text().trimmed();
     if (!volume && text.isEmpty()) continue;
-    const int type = volume ? static_cast<QComboBox*>(boundaries_->cellWidget(row,1))->currentIndex() : 0;
+    const int type = volume ? boundaryType(row) : 0;
     const QString bc = codes[type];
     const QString patch = bc == "wall" || bc == "symmetry" ? bc : QString("patch");
     const auto name = bc + "_" + QString::number(id);
@@ -1160,6 +1205,17 @@ void Workflow::renameFaces(const std::vector<std::pair<int, QString>>& renames) 
   }
 }
 
+int Workflow::boundaryType(int row) const {
+  if (row < 0 || row >= boundaries_->rowCount()) return 0;
+  if (auto* combo = qobject_cast<QComboBox*>(boundaries_->cellWidget(row, 1))) {
+    return combo->currentIndex();
+  }
+  if (auto* item = boundaries_->item(row, 1)) {
+    return std::clamp(item->data(Qt::UserRole).toInt(), 0, static_cast<int>(labels.size()) - 1);
+  }
+  return 0;
+}
+
 void Workflow::refreshWalls() {
   const QSignalBlocker guard(walls_);
   std::map<int,Qt::CheckState> checked;
@@ -1167,15 +1223,18 @@ void Workflow::refreshWalls() {
     auto* item=walls_->item(i);
     checked[item->data(Qt::UserRole).toInt()]=item->checkState();
   }
+  const bool updates = walls_->updatesEnabled();
+  if (updates) walls_->setUpdatesEnabled(false);
   walls_->clear();
   for (int row=0; row<boundaries_->rowCount(); ++row) {
-    if (static_cast<QComboBox*>(boundaries_->cellWidget(row,1))->currentIndex()!=0) continue;
+    if (boundaryType(row)!=0) continue;
     auto* item=new QListWidgetItem(boundaries_->item(row,0)->text(),walls_);
     item->setData(Qt::UserRole,row);
     const auto* face=layer_model_.face_by_id(boundaries_->item(row,0)->data(Qt::UserRole).toInt());
     const auto initial=face && face->surface_type!="plane" ? Qt::Checked : Qt::Unchecked;
     item->setCheckState(checked.contains(row)?checked.at(row):initial);
   }
+  if (updates) walls_->setUpdatesEnabled(true);
   updateLayers();
 }
 

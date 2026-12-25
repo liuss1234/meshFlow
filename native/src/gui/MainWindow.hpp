@@ -1,5 +1,6 @@
 #pragma once
 
+#include <QElapsedTimer>
 #include <QMainWindow>
 #include <QPoint>
 #include <QString>
@@ -129,6 +130,9 @@ class MainWindow : public QMainWindow {
   QAction* diagnose_action_ = nullptr;
   QAction* export_action_ = nullptr;
   QProgressBar* progress_ = nullptr;
+  QLabel* busy_elapsed_ = nullptr;
+  QTimer* busy_timer_ = nullptr;
+  QElapsedTimer busy_clock_;
 
   std::vector<QTreeWidgetItem*> group_items_;
   std::optional<meshflow::PolyMesh> current_mesh_;
@@ -137,6 +141,7 @@ class MainWindow : public QMainWindow {
   std::string last_quality_json_;
   meshflow::TessellatedGeometry cad_, surface_;
   std::optional<meshflow::SurfaceDiagnostics> surface_diagnostics_;
+  QString cached_brep_path_;
   bool running_ = false;
   std::jthread worker_;
 };
