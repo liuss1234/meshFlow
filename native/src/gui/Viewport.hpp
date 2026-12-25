@@ -73,6 +73,8 @@ class Viewport : public QOpenGLWidget, protected QOpenGLFunctions {
   // 由“目标→相机”方向向量设置视角（用于 ViewCube 的棱边/角点斜视图）。
   void setViewDirection(const QVector3D& direction,
                         const QVector3D& up_hint = QVector3D(0, 0, 1));
+  // 以最短弧旋转把当前视线对齐到目标方向，同时保持屏幕滚转（up）不发生跳变。
+  void snapViewDirection(const QVector3D& target_direction);
   QVector3D viewDirection() const { return -forwardDirection(); }
   QVector3D viewUp() const { return up_.normalized(); }
 

@@ -1,7 +1,10 @@
 #include <QApplication>
+#include <QMatrix4x4>
 #include <QMouseEvent>
 #include <QPoint>
 
+#include <algorithm>
+#include <cmath>
 #include <cstdlib>
 #include <iostream>
 
@@ -333,6 +336,47 @@ int main(int argc, char** argv) {
   expect(std::abs(QVector3D::dotProduct(cube_view.viewDirection(), cube_view.viewUp())) < 1e-4 &&
              std::abs(cube_view.viewUp().length() - 1.0f) < 1e-4,
          "diagonal view keeps a normalized orthogonal up vector");
+
+  // 最小转动回正：轻微偏离正视图且画面带滚转时，点击该面只做小角度旋转并保持滚转。
+  const QVector3D near_front = QVector3D(0.08f, -1.0f, 0.04f).normalized();
+  const QVector3D rolled_hint(std::sin(0.35f), 0.0f, std::cos(0.35f));
+  cube_view.setViewDirection(near_front, rolled_hint);
+  const QVector3D rolled_up_before = cube_view.viewUp();
+  const QVector3D front_target(0, -1, 0);
+  const float front_angle =
+      std::acos(std::clamp(QVector3D::dotProduct(near_front, front_target), -1.0f, 1.0f));
+  const QVector3D front_axis =
+      QVector3D::crossProduct(near_front, front_target).normalized();
+  QMatrix4x4 front_rotation;
+  front_rotation.rotate(front_angle * 180.0f / 3.14159265358979323846f, front_axis);
+  const QVector3D expected_up_after =
+      front_rotation.mapVector(rolled_up_before).normalized();
+  const QPointF front_face_position =
+      cube_view.viewCubeAnchor(Viewport::ViewCubePart::Face, 3);
+  const auto front_hit = cube_view.viewCubeHitTest(front_face_position.toPoint());
+  expect(front_hit.part == Viewport::ViewCubePart::Face && front_hit.index == 3,
+         "near-front view cube face anchor hits front face");
+  QMouseEvent front_press(QEvent::MouseButtonPress, front_face_position,
+                          front_face_position, Qt::LeftButton, Qt::LeftButton,
+                          Qt::NoModifier);
+  QApplication::sendEvent(&cube_view, &front_press);
+  QMouseEvent front_release(QEvent::MouseButtonRelease, front_face_position,
+                            front_face_position, Qt::LeftButton, Qt::NoButton,
+                            Qt::NoModifier);
+  QApplication::sendEvent(&cube_view, &front_release);
+  expect(nearly(cube_view.viewDirection(), front_target),
+         "near-front click snaps to the exact front direction");
+  expect(std::abs(QVector3D::dotProduct(cube_view.viewUp(), expected_up_after)) > 0.9999 &&
+             std::abs(QVector3D::dotProduct(cube_view.viewUp(), QVector3D(0, 0, 1))) < 0.98,
+         "minimal-rotation snap preserves current roll instead of resetting preset up");
+
+  // 180° 反向：绕当前屏幕 up 翻转，不产生额外滚转。
+  cube_view.setViewDirection({0, 1, 0}, rolled_hint);
+  const QVector3D back_up = cube_view.viewUp();
+  cube_view.snapViewDirection({0, -1, 0});
+  expect(nearly(cube_view.viewDirection(), {0, -1, 0}) &&
+             std::abs(QVector3D::dotProduct(cube_view.viewUp(), back_up)) > 0.9999,
+         "opposite-direction snap keeps up and avoids roll flip");
 
   // 双击视角立方体回到等轴测标准视角。
   cube_view.setViewPreset(Viewport::ViewPreset::Front);

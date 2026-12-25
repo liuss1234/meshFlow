@@ -8,6 +8,7 @@
 #include <QOpenGLBuffer>
 #include <QOpenGLShaderProgram>
 #include <QOpenGLVertexArrayObject>
+#include <QPainterPath>
 #include <QRubberBand>
 #include <QVector3D>
 #include <QVector4D>
@@ -125,8 +126,9 @@ bool triangle_intersects_rect(const QPointF triangle[3], const QRectF& rect) {
 
 // —— 视角立方体（ViewCube）静态几何与投影 ——
 // 面顺序：0=+X(右)，1=-X(左)，2=+Y(后)，3=-Y(前)，4=+Z(上)，5=-Z(下)。
-constexpr float kViewCubePixelScale = 26.0f;
-constexpr qreal kViewCubeOffset = 66.0;
+constexpr float kViewCubePixelScale = 23.0f;
+constexpr qreal kViewCubeOffset = 80.0;
+constexpr qreal kViewCubeAxisLength = 58.0;
 
 struct CubeFaceDef {
   QVector3D normal;
@@ -496,10 +498,43 @@ void Viewport::setViewDirection(const QVector3D& direction, const QVector3D& up_
   update();
 }
 
+void Viewport::snapViewDirection(const QVector3D& target_direction) {
+  if (target_direction.lengthSquared() < 1e-12f) {
+    return;
+  }
+  const QVector3D target = target_direction.normalized();
+  const QVector3D current = viewDirection().normalized();
+  // 取当前真实屏幕“上”方向（投影到垂直于视线的平面），后续只做最短弧旋转，
+  // 保留用户已有滚转；避免轻微偏离时用固定预设把整幅画面大幅翻转。
+  QVector3D current_up = up_ - current * QVector3D::dotProduct(up_, current);
+  if (current_up.lengthSquared() < 1e-8f) {
+    const QVector3D fallback =
+        std::abs(current.z()) > 0.9f ? QVector3D(0, 1, 0) : QVector3D(0, 0, 1);
+    current_up = fallback - current * QVector3D::dotProduct(fallback, current);
+  }
+  current_up.normalize();
+  const float cosine = std::clamp(QVector3D::dotProduct(current, target), -1.0f, 1.0f);
+  const QVector3D axis = QVector3D::crossProduct(current, target);
+  QVector3D target_up = current_up;
+  if (axis.lengthSquared() > 1e-10f) {
+    // 最短弧旋转：轴为 current×target，角度为两者夹角；对 up 施加同一旋转。
+    constexpr float kPi = 3.14159265358979323846f;
+    const float angle = std::acos(cosine);
+    QMatrix4x4 rotation;
+    rotation.rotate(angle * 180.0f / kPi, axis.normalized());
+    target_up = rotation.mapVector(current_up);
+  }
+  // axis≈0 且反向（180°）时绕当前屏幕 up 翻转，画面保持正立不滚转。
+  setViewDirection(target, target_up);
+  cube_hover_ = {};
+  update();
+}
+
 void Viewport::setViewCubeVisible(bool visible) {
   view_cube_visible_ = visible;
   cube_hover_ = {};
   cube_press_ = {};
+  if (!visible) unsetCursor();
   update();
 }
 
@@ -612,11 +647,9 @@ Viewport::ViewCubeHit Viewport::viewCubeHitTest(const QPoint& position) const {
 
 void Viewport::applyViewCubeHit(const ViewCubeHit& hit) {
   const CubeGeometry& cube = cube_geometry();
+  // 所有面/棱/角点点击统一使用最短弧旋转回正，避免固定视角预设造成大幅跳转。
   if (hit.part == ViewCubePart::Face && hit.index >= 0 && hit.index < 6) {
-    static constexpr ViewPreset kFacePresets[6] = {
-        ViewPreset::Right, ViewPreset::Left, ViewPreset::Back,
-        ViewPreset::Front, ViewPreset::Top, ViewPreset::Bottom};
-    setViewPreset(kFacePresets[static_cast<std::size_t>(hit.index)]);
+    snapViewDirection(cube.faces[static_cast<std::size_t>(hit.index)].normal);
     return;
   }
   if (hit.part == ViewCubePart::Edge && hit.index >= 0 && hit.index < 12) {
@@ -624,21 +657,13 @@ void Viewport::applyViewCubeHit(const ViewCubeHit& hit) {
     QVector3D direction = cube.faces[static_cast<std::size_t>(edge.face_a)].normal +
                           cube.faces[static_cast<std::size_t>(edge.face_b)].normal;
     if (direction.lengthSquared() < 1e-8f) return;
-    direction.normalize();
-    const QVector3D up_hint = std::abs(direction.z()) > 0.9f
-                                  ? QVector3D(0, direction.z() > 0.0f ? 1.0f : -1.0f, 0)
-                                  : QVector3D(0, 0, 1);
-    setViewDirection(direction, up_hint);
+    snapViewDirection(direction.normalized());
     return;
   }
   if (hit.part == ViewCubePart::Corner && hit.index >= 0 && hit.index < 8) {
     QVector3D direction = cube.vertices[static_cast<std::size_t>(hit.index)];
     if (direction.lengthSquared() < 1e-8f) return;
-    direction.normalize();
-    const QVector3D up_hint = std::abs(direction.z()) > 0.9f
-                                  ? QVector3D(0, direction.z() > 0.0f ? 1.0f : -1.0f, 0)
-                                  : QVector3D(0, 0, 1);
-    setViewDirection(direction, up_hint);
+    snapViewDirection(direction.normalized());
   }
 }
 
@@ -1136,21 +1161,61 @@ void Viewport::paintGL() {
 }
 
 void Viewport::paintViewCube(QPainter& painter) const {
-  if (!view_cube_visible_ || width() < 150 || height() < 150) {
+  if (!view_cube_visible_ || width() < 160 || height() < 160) {
     return;
   }
   const CubeGeometry& cube = cube_geometry();
   const QPointF center = viewCubeCenter();
-  const ProjectedCube projected =
-      project_cube(viewMatrix(), center, kViewCubePixelScale);
+  const QMatrix4x4 view = viewMatrix();
+  const ProjectedCube projected = project_cube(view, center, kViewCubePixelScale);
   painter.save();
   painter.setRenderHint(QPainter::Antialiasing);
-  // 半透明底座让立方体在复杂模型背景上仍清晰可辨。
-  painter.setPen(QPen(QColor(90, 115, 140, 55), 1.0));
-  painter.setBrush(QColor(255, 255, 255, 58));
-  painter.drawRoundedRect(QRectF(center.x() - 51.0, center.y() - 51.0, 102.0, 102.0), 9.0, 9.0);
 
-  // 仅绘制朝向相机的可见面，按远近排序避免相邻面描边重叠。
+  // 坐标轴（参考 Ansys Orientation Gadget：X 红 / Y 绿 / Z 蓝，带箭头与字母）。
+  struct AxisStyle {
+    QVector3D direction;
+    QColor color;
+    const char* label;
+  };
+  const std::array<AxisStyle, 3> axes = {{
+      {QVector3D(1, 0, 0), QColor("#d6362b"), "X"},
+      {QVector3D(0, 1, 0), QColor("#1b9a55"), "Y"},
+      {QVector3D(0, 0, 1), QColor("#2a63d4"), "Z"}}};
+  struct AxisLabel {
+    QPointF position;
+    QColor color;
+    QString text;
+  };
+  std::vector<AxisLabel> axis_labels;
+  std::vector<QColor> center_axis_dots;
+  for (const AxisStyle& axis : axes) {
+    const QVector3D camera = view.mapVector(axis.direction);
+    const QPointF screen_direction(camera.x(), -camera.y());
+    const double projected_length =
+        std::sqrt(QPointF::dotProduct(screen_direction, screen_direction));
+    QColor color = axis.color;
+    if (camera.z() < -0.05f) color.setAlpha(170);
+    if (projected_length * kViewCubeAxisLength < 6.0) {
+      center_axis_dots.push_back(color);
+      axis_labels.push_back({center + QPointF(12.0, -10.0), color,
+                             QString::fromUtf8(axis.label)});
+      continue;
+    }
+    const QPointF tip = center + screen_direction * kViewCubeAxisLength;
+    const QPointF unit = screen_direction / projected_length;
+    const QPointF normal(-unit.y(), unit.x());
+    // 轴线从中心伸出，稍后绘制的立方体会遮住内部段，形成从面穿出的 3D 效果。
+    painter.setPen(QPen(color, 2.4, Qt::SolidLine, Qt::RoundCap));
+    painter.drawLine(center, tip);
+    const QPointF back = tip - unit * 7.5;
+    painter.setPen(Qt::NoPen);
+    painter.setBrush(color);
+    painter.drawPolygon(QPolygonF{tip, back + normal * 3.5, back - normal * 3.5});
+    axis_labels.push_back({tip + unit * 9.0 + QPointF(-5.0, 5.0), color,
+                           QString::fromUtf8(axis.label)});
+  }
+
+  // 可见面与渐变光照（无独立底框，轻投影让方块直接悬浮在视口上）。
   std::vector<int> visible_faces;
   for (int i = 0; i < 6; ++i) {
     if (projected.face_visible[static_cast<std::size_t>(i)]) visible_faces.push_back(i);
@@ -1159,17 +1224,49 @@ void Viewport::paintViewCube(QPainter& painter) const {
     return projected.face_depth[static_cast<std::size_t>(left)] <
            projected.face_depth[static_cast<std::size_t>(right)];
   });
+  auto face_gradient = [](int index, bool hovered) {
+    if (hovered) return std::pair<QColor, QColor>(QColor("#fff2dd"), QColor("#ffc978"));
+    switch (index) {
+      case 4: return std::pair<QColor, QColor>(QColor("#ffffff"), QColor("#e8f0f8"));  // +Z 上
+      case 5: return std::pair<QColor, QColor>(QColor("#e8eef5"), QColor("#cfd9e4"));  // -Z 下
+      case 0: return std::pair<QColor, QColor>(QColor("#f6f9fc"), QColor("#dbe5ef"));  // +X 右
+      case 1: return std::pair<QColor, QColor>(QColor("#eef4fa"), QColor("#d3dee9"));  // -X 左
+      case 2: return std::pair<QColor, QColor>(QColor("#f8fafd"), QColor("#dfe8f1"));  // +Y 后
+      default: return std::pair<QColor, QColor>(QColor("#f0f5fa"), QColor("#d7e1ec")); // -Y 前
+    }
+  };
+  painter.setPen(Qt::NoPen);
+  painter.setBrush(QColor(28, 48, 70, 38));
   for (int index : visible_faces) {
-    const auto& face = cube.faces[static_cast<std::size_t>(index)];
+    QPolygonF shadow;
+    for (int vertex : cube.faces[static_cast<std::size_t>(index)].corners) {
+      shadow << projected.points[static_cast<std::size_t>(vertex)] + QPointF(2.4, 3.2);
+    }
+    painter.drawPolygon(shadow);
+  }
+  for (int index : visible_faces) {
     QPolygonF polygon;
-    for (int vertex : face.corners) {
+    for (int vertex : cube.faces[static_cast<std::size_t>(index)].corners) {
       polygon << projected.points[static_cast<std::size_t>(vertex)];
     }
     const bool hovered =
         cube_hover_.part == ViewCubePart::Face && cube_hover_.index == index;
-    painter.setBrush(hovered ? QColor(255, 178, 74, 240) : QColor(238, 244, 250, 238));
-    painter.setPen(QPen(hovered ? QColor("#c96a08") : QColor("#70839a"), 1.2));
+    const auto colors = face_gradient(index, hovered);
+    const QRectF bounds = polygon.boundingRect();
+    QLinearGradient gradient(bounds.topLeft(), bounds.bottomRight());
+    gradient.setColorAt(0.0, colors.first);
+    gradient.setColorAt(1.0, colors.second);
+    painter.setBrush(gradient);
+    painter.setPen(QPen(hovered ? QColor("#c46d12") : QColor("#8296ab"),
+                        hovered ? 1.5 : 1.1));
     painter.drawPolygon(polygon);
+  }
+
+  // 轴几乎正对/背对屏幕时在面中心画彩色圆点（参考 Orientation Gadget 的表现）。
+  for (const QColor& color : center_axis_dots) {
+    painter.setPen(QPen(QColor(255, 255, 255, 225), 1.5));
+    painter.setBrush(color);
+    painter.drawEllipse(center, 4.2, 4.2);
   }
 
   // 面文字：过度侧对屏幕的面不画字，避免文字挤在棱边附近。
@@ -1177,6 +1274,7 @@ void Viewport::paintViewCube(QPainter& painter) const {
   font.setPixelSize(11);
   font.setBold(true);
   painter.setFont(font);
+  const bool has_center_dot = !center_axis_dots.empty();
   for (int index : visible_faces) {
     if (projected.face_facing[static_cast<std::size_t>(index)] < 0.22f) continue;
     const auto& face = cube.faces[static_cast<std::size_t>(index)];
@@ -1185,9 +1283,10 @@ void Viewport::paintViewCube(QPainter& painter) const {
       label_center += projected.points[static_cast<std::size_t>(vertex)];
     }
     label_center /= 4.0;
+    if (has_center_dot) label_center += QPointF(0.0, -11.0);
     const bool hovered =
         cube_hover_.part == ViewCubePart::Face && cube_hover_.index == index;
-    painter.setPen(hovered ? QColor("#6d3500") : QColor("#2c4359"));
+    painter.setPen(hovered ? QColor("#6d3500") : QColor("#2b4259"));
     painter.drawText(QRectF(label_center.x() - 15.0, label_center.y() - 10.0, 30.0, 20.0),
                      Qt::AlignCenter, QString::fromUtf8(face.label));
   }
@@ -1198,21 +1297,41 @@ void Viewport::paintViewCube(QPainter& painter) const {
     const auto& edge = cube.edges[static_cast<std::size_t>(i)];
     const bool hovered =
         cube_hover_.part == ViewCubePart::Edge && cube_hover_.index == i;
-    painter.setPen(QPen(hovered ? QColor("#e87812") : QColor("#52677d"), hovered ? 3.2 : 1.2,
-                        Qt::SolidLine, Qt::RoundCap));
+    painter.setPen(QPen(hovered ? QColor("#e87812") : QColor(88, 110, 132, 210),
+                        hovered ? 3.0 : 1.0, Qt::SolidLine, Qt::RoundCap));
     painter.drawLine(projected.points[static_cast<std::size_t>(edge.vertex_a)],
                      projected.points[static_cast<std::size_t>(edge.vertex_b)]);
   }
 
-  // 可见角点：常显小圆点提示可点，悬停放大高亮。
-  for (int i = 0; i < 8; ++i) {
-    if (!projected.vertex_visible[static_cast<std::size_t>(i)]) continue;
-    const bool hovered =
-        cube_hover_.part == ViewCubePart::Corner && cube_hover_.index == i;
-    const qreal radius = hovered ? 5.2 : 2.3;
-    painter.setPen(QPen(hovered ? QColor("#c25e00") : QColor("#61768c"), 1.0));
-    painter.setBrush(hovered ? QColor("#ffb347") : QColor(247, 250, 253, 235));
-    painter.drawEllipse(projected.points[static_cast<std::size_t>(i)], radius, radius);
+  // +X,+Y,+Z 角点常显小灰点（参考 Orientation Gadget），其余角点仅悬停高亮。
+  if (projected.vertex_visible[7]) {
+    painter.setPen(QPen(QColor(255, 255, 255, 210), 0.8));
+    painter.setBrush(QColor("#8a98a8"));
+    painter.drawEllipse(projected.points[7], 2.1, 2.1);
+  }
+  if (cube_hover_.part == ViewCubePart::Corner && cube_hover_.index >= 0 &&
+      cube_hover_.index < 8 &&
+      projected.vertex_visible[static_cast<std::size_t>(cube_hover_.index)]) {
+    const QPointF position = projected.points[static_cast<std::size_t>(cube_hover_.index)];
+    painter.setPen(QPen(QColor(255, 255, 255, 230), 2.0));
+    painter.setBrush(QColor("#ffb347"));
+    painter.drawEllipse(position, 4.8, 4.8);
+  }
+
+  // 坐标轴字母：带白色描边光晕，确保在模型背景上清晰。
+  QFont axis_font = painter.font();
+  axis_font.setPixelSize(12);
+  axis_font.setBold(true);
+  for (const AxisLabel& label : axis_labels) {
+    QPainterPath path;
+    path.addText(label.position, axis_font, label.text);
+    painter.setBrush(QColor(255, 255, 255, 195));
+    painter.setPen(QPen(QColor(255, 255, 255, 195), 2.4, Qt::SolidLine, Qt::RoundCap,
+                        Qt::RoundJoin));
+    painter.drawPath(path);
+    painter.setBrush(label.color);
+    painter.setPen(QPen(label.color, 0.8));
+    painter.drawPath(path);
   }
   painter.restore();
 }
@@ -1424,6 +1543,7 @@ void Viewport::mouseDoubleClickEvent(QMouseEvent* event) {
 void Viewport::leaveEvent(QEvent* event) {
   if (cube_hover_.part != ViewCubePart::None) {
     cube_hover_ = {};
+    unsetCursor();
     update();
   }
   QOpenGLWidget::leaveEvent(event);
@@ -1524,6 +1644,8 @@ void Viewport::mouseMoveEvent(QMouseEvent* event) {
     const ViewCubeHit hover = viewCubeHitTest(event->pos());
     if (!(hover == cube_hover_)) {
       cube_hover_ = hover;
+      if (cube_hover_.part == ViewCubePart::None) unsetCursor();
+      else setCursor(Qt::PointingHandCursor);
       update();
     }
     return;
