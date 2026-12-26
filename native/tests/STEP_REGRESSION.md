@@ -151,3 +151,9 @@ if ($LASTEXITCODE) {throw 'linear FV diagnostic failed'}
 ### 8025 裁剪时的局部拒绝
 
 避交的初始平面位移也需要通过支撑检查。预裁剪仅在实测负支撑时回退相邻单元上本次提议的可动平面点，冻结被撤回点后重算原始邻域与外圈。没有可撤回的位移就报错，不接受反向面。尝试时同时守住顶点平均及投影面积/有符号体积两种权重下界；最终产品判定仍使用真实 FV 口径。各区 `precut.json` 的 `rejected_separation` 保存被拒单元和顶点。单区质量失败保留诊断，切勿当作已完成 CGNS/QFlux 交付。
+
+### 层顶距离与尺寸比的离线复核
+
+`python -B tests/test_cap_metrics.py` 覆盖共用面的方向、翘曲面投影形心、局部体积矩、协议及异常输入。`compare_caps.py`、`compare_dual.py` 与 `cap_tail.py` 按各自报告声明的 `fv_convention` 独立读取实际网格。v1 使用投影面积一阶矩、以各单元的面心均值为参考点的有向面锥；旧文件只在没有该字段时采用原来的三角扇口径。未知声明、层顶非正支撑和体积或距离不符都要报错。
+
+在新建的空输出目录中运行 `python -B tests/compare_caps.py <旧批> <新批> <输出目录>/cap-size.csv` 和 `python -B tests/cap_tail.py step <旧批> <新批> <输出目录>`。前者覆盖全部 26 组，后者只统计包含 meshflowLayers 的带层组。两份新表都不能替代原始回读或覆盖旧门禁记录。

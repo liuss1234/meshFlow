@@ -2,17 +2,12 @@ from pathlib import Path
 import csv,json,sys
 from compare_caps import compare
 import numpy as np
-from compare_dual import read_mesh
+from compare_dual import read_mesh, load, moments
 
 def pieces(folder):
     p,o,n,s,v=read_mesh(folder);ni=len(n);nc=int(max(o.max(),n.max()))+1
-    p-=p.mean(0);start=np.r_[0,np.cumsum(s)];vol=np.zeros(nc)
-    for i in range(0,len(o),50000):
-        j=min(i+50000,len(o));q=start[i:j+1]-start[i];a=p[v[start[i]:start[j]]];b=np.roll(a,-1,axis=0);b[q[1:]-1]=a[q[:-1]]
-        ctr=np.add.reduceat(a,q[:-1],axis=0)/s[i:j,None];ref=np.repeat(ctr,s[i:j],axis=0)
-        f=np.einsum('ij,ij->i',np.add.reduceat(np.cross(a-ref,b-ref),q[:-1],axis=0),ctr)/6.
-        np.add.at(vol,o[i:j],f);np.add.at(vol,n[i:j],-f[:len(n[i:j])])
-    assert vol.min()>0
+    start=np.r_[0,np.cumsum(s)]
+    _,_,vol,_=moments(folder,load(folder/'quality_checks.json'),p,o,n,s,v)
     left=o[:ni];right=n;classes=np.zeros(nc,int);a=np.r_[o,n];dims=np.r_[s,s[:ni]]
     wedge=(np.bincount(a)==5)&(np.bincount(a,weights=dims==4)==3)&(np.bincount(a,weights=dims==3)==2)
     from readfoam import layer_data
