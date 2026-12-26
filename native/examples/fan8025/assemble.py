@@ -324,7 +324,8 @@ def write_zone(zone, src, out, targets, precut=False, support=False):
                 cuts.max_shift=max(cuts.max_shift,float(abs(p[nodes,1]-y).max()))
                 p[nodes,1]=y
                 fitted_faces.update(np.flatnonzero(tags==k))
-                fitting[k]=fit(p,a,start,size,o,n,tags,k,y,targets[key],REMAINDERS[key],tol,Cuts,moments,pin)
+                fitting[k]=fit(p,a,start,size,o,n,tags,k,y,targets[key],REMAINDERS[key],tol,Cuts,moments,pin,
+                               before=dict(zip(nodes,original[:,[0,2]])))
                 tangent=max(tangent,float(np.linalg.norm(p[nodes]-original,axis=1).max(initial=0.)))
             cuts.register(nodes, y)
     groups = defaultdict(list)

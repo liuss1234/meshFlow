@@ -76,6 +76,29 @@ def _geometry(x, rows, owner, neighbour, active, nc):
     return which, vertex, fv, vol / 3, mid, normal, fc, fid, points
 
 
+class InvalidPortSupport(ValueError):
+    """Identify cells whose signed support would be lost in a trial."""
+    def __init__(self, owner, neighbour, bad):
+        self.cells = np.unique(np.r_[owner[bad], neighbour[bad & (neighbour >= 0)]])
+        super().__init__('FV orientation: unsupported cells '+str(self.cells[:12].tolist()))
+
+
+def _restore_port_vertices(p, x, before, local, nodes, fixed):
+    """Reject only incident in-plane proposals, never a cut or a layer."""
+    restored=[]
+    for v in sorted(nodes):
+        if v not in before or v not in local or v in fixed:
+            continue
+        if np.array_equal(p[v, [0, 2]], before[v]):
+            continue
+        p[v, [0, 2]] = before[v]
+        x[v] = p[v]
+        local[v] = p[v].copy()
+        fixed.add(v)
+        restored.append(int(v))
+    return restored
+
+
 def _quality(geom, o, n, centres, mass, volume):
     c, vc, mc, vol, mid, normal, fc, fid, pts = geom
     centres[c] = vc
@@ -94,8 +117,14 @@ def _quality(geom, o, n, centres, mass, volume):
     base = 0.4 * h
     delta = mass[n[internal]] - mass[o[internal]]
     hf = dot(normal[internal], delta)
-    if np.any(h <= 0) or np.any(hf <= h[internal]):
-        raise ValueError("FV orientation")
+    bad = h <= 0
+    bad[internal] |= hf <= h[internal]
+    if np.any(bad):
+        raise InvalidPortSupport(o, n, bad)
+    # Collinear split vertices can affect the legacy interpolation weight;
+    # they must not be allowed to hide weak signed FV support either.
+    fraction = h[internal] / hf
+    weight = np.minimum(weight, np.minimum(fraction, 1.0 - fraction))
     t[internal] = d[internal] - delta * (h[internal] / hf)[:, None]
     base[internal] = 0.2 * norm(delta)
     length = norm(t)
@@ -107,7 +136,7 @@ def _quality(geom, o, n, centres, mass, volume):
     return weight, skew, cosine, np.minimum(ratio, 1 / ratio)
 
 
-def fit(p, a, start, size, owner, neighbour, tags, k, y, targets, wall, tol, Cuts, centroids, locked=()):
+def fit(p, a, start, size, owner, neighbour, tags, k, y, targets, wall, tol, Cuts, centroids, locked=(), *, before=None):
     """Move only interior vertices on the receiving plane; never move a CAD trim.
 
     Reject any candidate that worsens a failing internal stencil, creates a
@@ -247,8 +276,6 @@ def fit(p, a, start, size, owner, neighbour, tags, k, y, targets, wall, tol, Cut
                         fail[f] = max(fail.get(f, 0.0), 8.0)
         return (w, sk[~boundary], cos, vc, sk[boundary], fail)
 
-    evaluate(halo, True)
-
     def metrics(q):
         w, si, cs, vc, sb, _ = q
         return (
@@ -258,7 +285,24 @@ def fit(p, a, start, size, owner, neighbour, tags, k, y, targets, wall, tol, Cut
             float(sb.max(initial=0)),
         )
 
-    initial = evaluate(primary)
+    # Crossing separation is a proposal, not a trusted starting state.
+    # Rebuild both the active shell and its halo after every rejection. Each
+    # retry must restore at least one previously displaced vertex or fail.
+    stats['rejected_separation'] = []
+    while True:
+        evaluate(halo, True)
+        try:
+            initial = evaluate(primary)
+            break
+        except InvalidPortSupport as exc:
+            if before is None:
+                raise
+            incident = {v for c in exc.cells for f in cells[c] for v in rows[f]}
+            restored = _restore_port_vertices(p, x, before, original, incident, fixed)
+            if not restored:
+                raise
+            stats['rejected_separation'].append(dict(cells=exc.cells.tolist(), nodes=restored))
+            print('port support rollback', k, exc.cells.tolist(), restored, flush=True)
     stats["before"] = metrics(initial)
     print("port preview", k, stats["before"], flush=True)
     # Search both ways along the local contour normal. Landing on an exact

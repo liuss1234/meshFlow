@@ -147,3 +147,7 @@ if ($LASTEXITCODE) {throw 'linear FV diagnostic failed'}
 - 另跑 `python -B tests/fv_regression.py <kit/runs/批次> <全新输出目录> --exports`。它用独立的投影面积一阶矩和有符号体积复算，并核对 CGNS/VTK、低权重、反向支撑、夹角、邻接体积比、线性 GG 和二次场 QR。保留原包 `audit.py` 的结果；顶点均值法和投影面积法不同，不能将差异算作几何改善，也不能用补验覆盖超时或旧门禁失败。
 - 风扇 OFF 仍使用四份冻结输入加 `--no-optional-repair`，不做匹配尺寸的可选优化。成功装配、CGNS 独立回读与两进程 QFlux 验证后，执行 `bash tests/check_ports.sh <案例目录> <全新日志目录> --off`，再执行 `python -B examples/fan8025/product_gate.py <案例目录> <日志目录> <新回执.json> --off`。应有 4 个原区及 4 个裁剪区 × 65°/80° = 16 份验证，缺一即不放行。ON 不加这两个 `--off`，仍需 2 个匹配区及 4 个裁剪区共 12 份。失败时不跳过严格检查强行导出。
 - 脚本反例：`python -B tests/test_product_gate.py`、`python -B tests/test_strict_readback.py`、`python -B examples/fan8025/test_precut.py`。预裁剪需 NumPy + Shapely ≥2.1，回读还需 h5py 和 VTK。独立桌面 GUI 复测与整机放行另计；这些诊断不验证流场精度。
+
+### 8025 裁剪时的局部拒绝
+
+避交的初始平面位移也需要通过支撑检查。预裁剪仅在实测负支撑时回退相邻单元上本次提议的可动平面点，冻结被撤回点后重算原始邻域与外圈。没有可撤回的位移就报错，不接受反向面。尝试时同时守住顶点平均及投影面积/有符号体积两种权重下界；最终产品判定仍使用真实 FV 口径。各区 `precut.json` 的 `rejected_separation` 保存被拒单元和顶点。单区质量失败保留诊断，切勿当作已完成 CGNS/QFlux 交付。

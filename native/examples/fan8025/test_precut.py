@@ -4,10 +4,39 @@ import unittest
 import numpy as np
 import shapely as sh
 from assemble import Cuts
-from precut import _geometry, _quality, coalesce
+from precut import InvalidPortSupport, _geometry, _quality, _restore_port_vertices, coalesce
 
 
 class TestPort(unittest.TestCase):
+    def test_signed_weight_and_bad_incident_cells(self):
+        # Two prepared centres: a near-zero FV support can be hidden by the
+        # arithmetic vertex mean. The failed trial must name both cells.
+        centres = np.array([[-1., 0., 0.], [1., 0., 0.]])
+        centre = np.zeros((1, 3))
+        def preview(h):
+            mass = np.array([[-h, 0., 0.], [1., 0., 0.]])
+            geom = (np.arange(2), centres, mass, np.ones(2), centre,
+                    np.array([[1.,0.,0.]]), centre, np.array([0]), centre)
+            return _quality(geom, np.array([0]), np.array([1]), centres.copy(), mass.copy(), np.ones(2))
+        self.assertAlmostEqual(preview(.02)[0][0], .02/1.02)
+        with self.assertRaises(InvalidPortSupport) as error:
+            preview(-.01)
+        self.assertEqual(error.exception.cells.tolist(), [0,1])
+
+    def test_reject_only_incident_free_displacements(self):
+        p = np.array([[1.,-2.,3.], [4.,-2.,5.], [6.,-2.,7.]])
+        x = p.copy()
+        fixed = {1}
+        local = {i: row.copy() for i,row in enumerate(p)}
+        before = {i: row[[0,2]]+.01 for i,row in enumerate(p)}
+        def restore():
+            return _restore_port_vertices(p,x,before,local,{0,1},fixed)
+        self.assertEqual(restore(), [0])
+        np.testing.assert_allclose(p, [[1.01,-2.,3.01],[4.,-2.,5.],[6.,-2.,7.]])
+        np.testing.assert_array_equal(p,x)
+        np.testing.assert_array_equal(p[0],local[0])
+        self.assertEqual(restore(), [])
+
     def test_actual_intersection_is_propagated(self):
         p = np.array([[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [1.0, 0.0, 1.0], [0.0, 0.0, 1.0], [0.0, 1.0, 0.0]])
         c = Cuts(p)
