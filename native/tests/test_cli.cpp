@@ -125,6 +125,18 @@ int main(int argc, char** argv) {
       expect(gmsh_hybrid, "providers: gmsh hybrid hex-dominant route available");
       expect(gmsh_hex, "providers: gmsh all-hex route available");
     }
+    for (const auto flag : {"--help", "-h"}) {
+      const auto r=run(executable,{flag});
+      expect(r.code==0 && contains(r.out,"meshflow inspect") && r.err.empty(),"explicit help");
+    }
+    {
+      const auto r=run(executable,{"--invalid-option"});
+      expect(r.code!=0 && r.out.empty() && contains(r.err,"--invalid-option"),"unrecognized flag");
+      const auto missing=run(executable,{"inspect",step+".missing.step"});
+      expect(missing.code!=0 && contains(missing.err,"missing.step") && !contains(missing.err,"points"),"missing CAD is not a mesh");
+      const auto extra=run(executable,{"inspect",step,"--extra"});
+      expect(extra.code!=0 && contains(extra.err,"--extra"),"extra inspect argument");
+    }
     // 未知命令必须返回非零并打印用法。
     {
       const Completed result = run(executable, {"unknown-command", "argument", "extra"});
