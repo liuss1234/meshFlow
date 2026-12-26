@@ -15,6 +15,7 @@ struct AgglomerationStats {
 // Construction decisions only. Counts are not final mesh violations.
 struct FvGuardStats {
   std::size_t weak_contacts=0, alternate_sites=0, unresolved=0, layer_vetoes=0;
+  std::size_t contact_trials=0, placed_sites=0, star_splits=0, unplaced_contacts=0;
   std::map<std::string,std::size_t> rollbacks;
   int first_face=-1;
   double first_owner=0, first_neighbour=0;

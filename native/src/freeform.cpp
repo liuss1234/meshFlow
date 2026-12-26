@@ -1,3 +1,4 @@
+#include "fv_contacts.hpp"
 #include "layer_dual.hpp"
 #include "backend.hpp"
 #include "dual_grading.hpp"
@@ -1281,6 +1282,12 @@ void generate_freeform(const GeometryModel& model,const TessellatedGeometry& sur
         front.stats.wedge_count+=extra*result.mesh.requested_layers;
       }
     }
+  }
+  // A cap may have a different partner after core packing. The optional
+  // path is never invoked in OFF; retain the exact pre-placement stencil.
+  if (honey) {
+    providers::capture(result.mesh,"contact-input");
+    fv::place_contacts(result.mesh,result.grading->fv_guard,offsets);
   }
   if (recipe.boundary_layer->terminate_at_features && result.agglomeration) {
     auto& stats=front.stats;

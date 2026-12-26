@@ -9,6 +9,8 @@
 #include "meshflow/polymesh.hpp"
 #include "meshflow/polyhedral.hpp"
 #include "../src/fv_site.hpp"
+#include "../src/fv_contacts.hpp"
+#include <numeric>
 #include "../src/boundary_ring.hpp"
 #include <numbers>
 
@@ -74,6 +76,61 @@ void test_site_rollback() {
   expect(fresh.volumes==st.volumes,"accepted cached moments match full rebuild");
   fv::SiteTrial wall(m,st,m.faces.back().nodes.front(),{int(m.faces.size())-1});
   expect(wall.propose({0.,0.,0.},{})!=nullptr,"wall site is immutable");
+}
+
+void test_frozen_cap_contact() {
+  using namespace meshflow;
+  // A regular core tetrahedron, its three reflected neighbours and one
+  // thin prism. All four parent vertices occur on boundary faces.
+  auto fixture=[](double thickness) {
+    const double r=1./std::sqrt(3.), h=std::sqrt(8./3.);
+    std::vector<Vec3> p{{-1,-r,0},{1,-r,0},{0,2*r,0},{0,0,h}};
+    std::vector<Cell> cells{{"tet",{0,1,2,3},{}}};
+    for (int i=0;i<3;++i) {
+      const int a=(i+1)%3, b=(i+2)%3;
+      p.push_back((p[a]+p[b]+p[3])*(2./3.)-p[i]);
+      cells.push_back({"tet",{a,b,3,4+i},{}});
+    }
+    for (int i=0;i<3;++i) p.push_back(p[i]-Vec3{0,0,thickness*h});
+    cells.push_back({"prism",{7,8,9,0,1,2},{}});
+    auto mesh=from_cells(p,cells,{{{7,8,9},"base"}},{{"base",{"wall","wall"}}});
+    mesh.requested_layers=1;
+    for (auto& patch:mesh.patches) if (patch.name=="base") mesh.layer_depths.emplace(patch.start,1);
+    return mesh;
+  };
+  for (double thickness:{.02,.00001}) {
+    auto m=fixture(thickness);
+    const auto initial=m;
+    const fv::Stencil s(m);
+    const int first=m.layer_depths.begin()->first;
+    expect(s.contact(m,0).weight<.05,"weak fixed cap in test");
+    FvGuardStats stats;
+    std::vector<Vec3> offsets(m.points.size());
+    fv::place_contacts(m,stats,offsets);
+    const fv::Stencil t(m);
+    const auto sum=[](const auto& x){return std::accumulate(x.begin(),x.end(),0.);};
+    expect(std::abs(sum(s.volumes)-sum(t.volumes))<1.e-12,"star conserves volume");
+    expect(m.points.size()==offsets.size(),"offset field follows Steiner site");
+    for (int i=0;i<int(initial.points.size());++i)
+      expect(norm(m.points[i]-initial.points[i])==0,"boundary/column vertices fixed");
+    if (thickness<.001) {
+      expect(!stats.star_splits && stats.unplaced_contacts==1,"unattainable support is reported");
+      expect(m.faces.size()==initial.faces.size() && m.points.size()==initial.points.size() &&
+             m.layer_depths==initial.layer_depths && t.volumes==s.volumes,"rejected star leaves no edits");
+    } else {
+      expect(stats.star_splits==1 && !stats.unplaced_contacts && m.cells.size()==8,"one feasible star");
+      expect(m.layer_depths.contains(first+6) && m.faces[first+6].nodes==initial.faces[first].nodes,
+             "layer addressing follows extra internal faces");
+      expect(m.is_layer(4) && t.volumes[4]==s.volumes[4],"first height and prism preserved");
+      for (int i=0;i<int(m.faces.size());++i) {
+        auto x=t.contact(m,i);
+        expect(x.valid() && x.weight>=.05 && x.skew<=4,"all star supports and backside weights checked");
+      }
+      order_internal_faces(m);
+      build_cells(m);
+      expect(m.is_layer(4) && m.cells.size()==8,"ordered star and layer remain readable");
+    }
+  }
 }
 
 void test_protected_corner() {
@@ -169,6 +226,7 @@ int main() {
     expect(!crossed_planar_ring(p,{0,2,1,3},{0,1,0}),"noncoplanar edges do not cross");
   }
   test_site_rollback();
+  test_frozen_cap_contact();
   test_protected_corner();
   test_face_order();
   test_roundtrip();

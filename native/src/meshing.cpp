@@ -1,3 +1,4 @@
+#include "fv_contacts.hpp"
 #include "meshflow/meshing.hpp"
 #include "backend.hpp"
 #include "dual_grading.hpp"
@@ -406,6 +407,10 @@ static MeshResult generate_impl(const GeometryModel& model, const Recipe& recipe
       providers::capture(mesh,"after-planarity");
       result.quality_merges += repair_pairs(mesh, recipe.polyhedral.max_faces);
       }
+      // A site belongs to the finished dual stencil, not the temporary
+      // fragments preceding agglomeration. Fit once after partner selection.
+      providers::capture(mesh,"contact-input");
+      fv::place_contacts(mesh,result.grading->fv_guard,offsets);
     }
   } else if (!gmsh_dual && !gmsh_hex && (recipe.algorithm == "polyhedral" ||
       (recipe.polyhedral.enabled && recipe.polyhedral.strategy == "agglomerate"))) {

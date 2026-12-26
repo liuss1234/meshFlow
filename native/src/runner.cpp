@@ -390,6 +390,8 @@ json grading_json(const GradingStats& s) {
   const auto& v=s.fv_guard;
   json guard{{"weak_contacts",v.weak_contacts},{"alternate_sites",v.alternate_sites},
              {"unresolved",v.unresolved},{"rollback_reasons",v.rollbacks},{"layer_vetoes",v.layer_vetoes}};
+  guard["contacts"]={{"weak",v.contact_trials},{"placed_sites",v.placed_sites},
+                     {"interior_stars",v.star_splits},{"unplaced",v.unplaced_contacts}};
   if (v.first_face>=0) guard["first_weak_before_ordering"]={{"face",v.first_face},
       {"owner_m",v.first_owner},{"neighbour_m",v.first_neighbour}};
   return {{"fv_guard",guard},{"slope",s.slope},{"tet_trial_sites",s.trial_sites},{"accepted_dual_updates",s.dual_moves},

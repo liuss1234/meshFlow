@@ -590,24 +590,37 @@ std::map<int, int> prepare_gmsh(const GeometryModel& model, const Recipe& recipe
     }
     const bool has_tiny_feature = !tiny_surfaces.empty();
     bool trimmed = false;
+    bool protected_feature = false;
     if (!trim_candidates.empty()) {
       const auto initial_mapping = match_surfaces(model);
-      if (auto trim = trim_micro_cone_tip(model, initial_mapping, trim_candidates,
-                                          diagonal, size)) {
-        surface_overrides = std::move(trim->mapping);
-        trimmed = true;
-        result.warnings.push_back(
-            "预处理：已自动去除 1 个不可分辨的微小尖端特征（目标截面半径=" +
-            std::to_string(trim->target_radius) + "，体积损失=" +
-            std::to_string(trim->volume_loss_fraction * 100.0) + "%）");
-        backend::record(result,
-                        {{"micro_tip_trim", "1"},
-                         {"micro_tip_cut_offset", std::to_string(trim->cut_offset)},
-                         {"micro_tip_target_radius", std::to_string(trim->target_radius)},
-                         {"micro_tip_volume_loss", std::to_string(trim->volume_loss_fraction)}});
+      // An explicitly sized CAD face is not disposable. OCC removes groups
+      // atomically and may also rebuild an adjacent member of the same group.
+      std::set<int> sized;
+      for (const auto& group : plan.groups) sized.insert(group.faces.begin(), group.faces.end());
+      auto constrained = [&](int tag) {
+        auto it = initial_mapping.find(tag);
+        return it != initial_mapping.end() && sized.contains(it->second);
+      };
+      protected_feature = std::any_of(tiny_surfaces.begin(), tiny_surfaces.end(), constrained);
+      if (protected_feature) backend::record(result, {{"surface_defeature_skipped", "explicit-local-size"}});
+      if (!std::any_of(trim_candidates.begin(), trim_candidates.end(), constrained)) {
+        if (auto trim = trim_micro_cone_tip(model, initial_mapping, trim_candidates,
+                                            diagonal, size)) {
+          surface_overrides = std::move(trim->mapping);
+          trimmed = true;
+          result.warnings.push_back(
+              "预处理：已自动去除 1 个不可分辨的微小尖端特征（目标截面半径=" +
+              std::to_string(trim->target_radius) + "，体积损失=" +
+              std::to_string(trim->volume_loss_fraction * 100.0) + "%）");
+          backend::record(result,
+                          {{"micro_tip_trim", "1"},
+                           {"micro_tip_cut_offset", std::to_string(trim->cut_offset)},
+                           {"micro_tip_target_radius", std::to_string(trim->target_radius)},
+                           {"micro_tip_volume_loss", std::to_string(trim->volume_loss_fraction)}});
+        }
       }
     }
-    if (has_tiny_feature && !trimmed) {
+    if (has_tiny_feature && !trimmed && !protected_feature) {
       try {
         gmsh::vectorpair volumes;
         gmsh::model::getEntities(volumes, 3);

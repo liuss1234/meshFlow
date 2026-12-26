@@ -33,6 +33,7 @@ add_library(meshflow_core
   src/meshing.cpp
   src/polyhedral.cpp
   src/dual.cpp
+  src/fv_contacts.cpp
   src/dual_grading.cpp
   src/dual_joint.cpp
   src/backend.cpp

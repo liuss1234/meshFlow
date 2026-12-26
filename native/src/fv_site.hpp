@@ -89,6 +89,7 @@ class SiteTrial {
     }
     neighbours.assign(ring.begin(),ring.end());
   }
+  bool movable() const { return !frozen && !cells.empty(); }
   // Commit once or retry another barycentric rule on the original star.
   const char* propose(Vec3 point,const Criteria& q) {
     if (frozen || cells.empty()) return "fixed";
