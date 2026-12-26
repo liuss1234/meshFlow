@@ -8,7 +8,7 @@
 #include "meshflow/mesh.hpp"
 #include "meshflow/polymesh.hpp"
 #include "meshflow/polyhedral.hpp"
-#include "../src/fv_stencil.hpp"
+#include "../src/fv_site.hpp"
 #include "../src/boundary_ring.hpp"
 #include <numbers>
 
@@ -46,6 +46,34 @@ meshflow::PolyMesh make_cube(bool inverted) {
   mesh.cell_faces.push_back(cell_faces);
   mesh.patches.push_back({"walls", "wall", "wall", 0, static_cast<int>(mesh.faces.size())});
   return mesh;
+}
+
+void test_site_rollback() {
+  using namespace meshflow;
+  auto m=vertex_dual(from_cells({{1,1,1},{1,-1,-1},{-1,1,-1},{-1,-1,1}},{{"tet",{0,1,2,3},{}}}));
+  fv::Stencil st(m);
+  int centre=-1;
+  for (int v=0;v<int(m.points.size());++v) if (norm(m.points[v])<1.e-12) centre=v;
+  expect(centre>=0,"regular tet has a free interior dual centre");
+  if (centre<0) return;
+  std::vector<int> faces;
+  for (int i=0;i<int(m.faces.size());++i) {
+    const auto& loop=m.faces[i].nodes;
+    if (std::find(loop.begin(),loop.end(),centre)!=loop.end()) faces.push_back(i);
+  }
+  const auto original=st;
+  const auto point=m.points[centre];
+  fv::SiteTrial site(m,st,centre,faces);
+  expect(site.propose({3.,3.,3.},{})!=nullptr,"a collapsed or inverted star is vetoed");
+  expect(norm(m.points[centre]-point)==0 && st.volumes==original.volumes,"rollback restores point and volumes");
+  for (int c:site.cells) expect(norm(st.centres[c]-original.centres[c])==0,"restored cell moment");
+  for (int i:faces) expect(norm(st.faces[i].centroid-original.faces[i].centroid)==0 &&
+      st.faces[i].area==original.faces[i].area,"restored support planes");
+  expect(site.propose({.01,.01,.01},{})==nullptr,"valid alternative accepted after rejected trial");
+  const fv::Stencil fresh(m);
+  expect(fresh.volumes==st.volumes,"accepted cached moments match full rebuild");
+  fv::SiteTrial wall(m,st,m.faces.back().nodes.front(),{int(m.faces.size())-1});
+  expect(wall.propose({0.,0.,0.},{})!=nullptr,"wall site is immutable");
 }
 
 void test_protected_corner() {
@@ -140,6 +168,7 @@ int main() {
     p[1].y+=.01;
     expect(!crossed_planar_ring(p,{0,2,1,3},{0,1,0}),"noncoplanar edges do not cross");
   }
+  test_site_rollback();
   test_protected_corner();
   test_face_order();
   test_roundtrip();

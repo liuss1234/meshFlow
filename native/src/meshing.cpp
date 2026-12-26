@@ -379,7 +379,7 @@ static MeshResult generate_impl(const GeometryModel& model, const Recipe& recipe
       auto& stats=result.grading.emplace();
       const auto slope=recipe.sizing.growth ? *recipe.sizing.growth-1. : .30;
       auto moves=fit_tetra_sites(mesh,slope,{},stats);
-      mesh=guarded_dual(mesh,result.rejected_seeds,moves,&offsets);
+      mesh=guarded_dual(mesh,result.rejected_seeds,moves,&offsets,&stats.fv_guard);
     }
     if (!recipe.boundary_layer) {
       providers::capture(mesh,"generated");

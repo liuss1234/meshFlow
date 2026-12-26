@@ -3,7 +3,6 @@
 #include "layer_dual.hpp"
 #include "meshflow/checks.hpp"
 #include "ordered_nodes.hpp"
-#include "volume_moments.hpp"
 #include <algorithm>
 #include <array>
 #include <bit>
@@ -28,14 +27,14 @@ void dedup(Ids &a) {
   a.erase(std::unique(a.begin(), a.end()), a.end());
 }
 struct Moment {
-  Vec3 mean, mass, fv;
+  Vec3 mean, fv;
   double volume = 0, support = 0;
 };
 struct Measures {
-  double cosine = 1., native = 1., mass = 1., weight = .5, skew = 0., fv_skew = 0., ratio = 1., growth = 0.;
+  double cosine = 1., weight = .5, fv_skew = 0., ratio = 1., growth = 0.;
 };
 struct JointCavity {
-  // Three centres: native vertex mean, signed volume centroid, and FV projected moment.
+  // Vertex mean only orients the triangle fan. All flow contacts use FV moments.
 
   PolyMesh &m;
   int budget;
@@ -59,7 +58,6 @@ struct JointCavity {
     for (int v : nodes)
       z.mean += m.points[v];
     z.mean = z.mean / nodes.size();
-    z.mass = volume_center(m, c, z.mean);
     for (int j : m.cell_faces[c])
       z.volume += dot(g[j].normal, g[j].centroid - z.mean) * g[j].area * (m.faces[j].owner == c ? 1. : -1.);
     z.volume /= 3.;
@@ -102,52 +100,22 @@ struct JointCavity {
     auto d = state[f.neighbour].fv - state[f.owner].fv;
     return dot(g[i].normal, d) / norm(d);
   }
-  Measures metrics(const Face &f, const FaceGeometry &geom, const FaceGeometry &fg, const Moment &a,
+  Measures metrics(const Face &f, const FaceGeometry &fg, const Moment &a,
                    const Moment *b, int dir) const {
     Measures z;
-    auto h = fg.centroid - a.fv;
-    const double y = dot(h, fg.normal);
-    if (!(y > 0)) {
-      z.weight = -1.;
-      return z;
+    const auto x=fv::measure(m,f.nodes,fg,a.fv,b?&b->fv:nullptr);
+    z.weight=x.weight;
+    z.cosine=x.cosine;
+    z.fv_skew=x.skew;
+    if (b) {
+      if (dir && x.valid()) z.growth=dir==1 ? x.neighbour/x.owner : x.owner/x.neighbour;
+      z.ratio=std::min(a.support,b->support)/std::max(a.support,b->support);
     }
-    if (!b) {
-      z.fv_skew = fv::relative_skew(m, f.nodes, fg, h - fg.normal * y, .4 * y);
-      if (!(dot(geom.centroid - a.mean, geom.normal) > 0 && dot(geom.centroid - a.mass, geom.normal) > 0))
-        z.weight = -1.;
-      return z;
-    }
-    auto measure = [&](Vec3 u, Vec3 v, const FaceGeometry &plane, bool fv) {
-      auto span = v - u, offset = plane.centroid - u;
-      double D = dot(span, geom.normal), L = norm(span);
-      if (!(D > 0)) {
-        z.weight = -1.;
-        return -1.;
-      }
-      double t = dot(offset, geom.normal) / D;
-      if (!fv)
-        z.weight = std::min({z.weight, t, 1 - t});
-      else if (!(t > 0 && t < 1))
-        z.weight = -1.;
-      if (fv)
-        z.fv_skew = fv::relative_skew(m, f.nodes, plane, offset - span * t, .2 * L);
-      else
-        z.skew = std::max(z.skew, norm(offset - span * t) / L);
-      return D / L;
-    };
-    z.native = measure(a.mean, b->mean, geom, false);
-    z.mass = measure(a.mass, b->mass, geom, false);
-    z.cosine = measure(a.fv, b->fv, fg, true);
-    if (dir) {
-      double t = dot(geom.centroid - a.mass, geom.normal), u = dot(b->mass - geom.centroid, geom.normal);
-      z.growth = dir == 1 ? u / t : t / u;
-    }
-    z.ratio = std::min(a.volume, b->volume) / std::max(a.volume, b->volume);
     return z;
   }
   Measures values(int i) const {
     const auto &f = m.faces[i];
-    return metrics(f, g[i], st.faces[i], state[f.owner], f.neighbour < 0 ? nullptr : &state[f.neighbour],
+    return metrics(f, st.faces[i], state[f.owner], f.neighbour < 0 ? nullptr : &state[f.neighbour],
                    cap[i] ? (layer[f.owner] ? 1 : -1) : 0);
   }
   // Keep a new warning from appearing. When repairing an extreme face,
@@ -159,7 +127,7 @@ struct JointCavity {
       double a = std::max(warn - c, 0.), b = std::max(severe + .015 - c, 0.);
       return a * a + 550. * b * b;
     };
-    return cost(z.cosine) + .04 * cost(z.native) + .04 * cost(z.mass);
+    return cost(z.cosine);
   }
   bool safe(const Measures &old, const Measures &x, bool extreme = false, double floor = -1.) const {
     constexpr double e = 1e-10;
@@ -169,18 +137,16 @@ struct JointCavity {
       return std::min(c, std::max(floor, 0.));
     };
     return x.weight >= lim.min_face_weight && x.weight + e >= std::min(.052, old.weight) &&
-           x.skew <= std::min(lim.skewness_fail - .02, std::max(1., old.skew)) + e &&
            x.fv_skew <= std::min(lim.skewness_fail - .01, std::max(2.5, old.fv_skew)) + e &&
            x.ratio >= lim.min_volume_ratio && x.ratio + e >= std::min(.015, old.ratio) &&
-           x.cosine + e >= bound(old.cosine) && x.native + e >= bound(old.native) &&
-           x.mass + e >= bound(old.mass) && x.growth <= std::max(2.5, old.growth) + e;
+           x.cosine + e >= bound(old.cosine) && x.growth <= std::max(2.5, old.growth) + e;
   }
   // An outward, closed two-manifold with spherical Euler characteristic,
   // strictly positive signed triangle fans, and a usable FV support volume.
   bool integrate(const std::vector<Face> &skin, Moment &r, int &obstruction) const {
     Ids ids;
     std::set<Edge> edges;
-    Vec3 ref;
+    std::vector<FaceGeometry> planes;
     for (auto &f : skin) {
       int a = f.nodes.back();
       for (int b : f.nodes) {
@@ -188,8 +154,7 @@ struct JointCavity {
         ids.push_back(b);
         a = b;
       }
-      auto z = face_geometry(m.points, f.nodes);
-      ref += fv::area_center(m, f.nodes, z);
+      planes.push_back(fv::geometry(m,f.nodes));
     }
     for (auto [a, b] : edges)
       if (!edges.contains({b, a})) return false;
@@ -198,7 +163,8 @@ struct JointCavity {
     for (int v : ids)
       r.mean += m.points[v];
     r.mean = r.mean / ids.size();
-    ref = ref / skin.size();
+    const auto x=fv::moment(planes.size(),[&](std::size_t k){return planes[k];});
+    r.fv=x.centre;r.support=x.volume;
     for (auto &f : skin) {
       auto geom = face_geometry(m.points, f.nodes);
       auto a = geom.centroid - r.mean;
@@ -215,19 +181,11 @@ struct JointCavity {
           return false;
         }
         r.volume += w;
-        r.mass += (a + p + q) * w;
         p = q;
       }
-      auto b = fv::area_center(m, f.nodes, geom) - ref;
-      auto w = dot(geom.normal, b) * geom.area;
-      r.support += w;
-      r.fv += b * w;
     }
-    if (!(r.volume > 6 * lim.min_volume && r.support > 3 * lim.min_volume)) return false;
-    r.mass = r.mean + r.mass / (4 * r.volume);
-    r.volume /= 6.;
-    r.fv = ref + r.fv * (.75 / r.support);
-    r.support /= 3.;
+    if (!(r.volume>6*lim.min_volume && r.support>lim.min_volume)) return false;
+    r.volume/=6.;
     return true;
   }
   std::vector<int> parent;
@@ -306,18 +264,18 @@ struct JointCavity {
     };
     // A shell may still have many triangles after all its contacts on
     // one side collapse to the same neighbour. Check the merged stencil
-    // and every adjacent cell losing two or more distinct neighbours.
-    if (!m.polygon_stacks.empty()) {
+    // and every adjacent cell: even one changed centre can destroy rank.
+    {
       fv::DirectionRank rank;
-      std::map<int,std::set<int>> neighbours;
+      std::set<int> neighbours;
       bool interior=true;
       for (const auto& f:hull) {
         if (f.neighbour<0) {interior=false;continue;}
         rank.add(include(f.neighbour)->fv-merged.fv);
-        neighbours[f.neighbour].insert(f.owner);
+        neighbours.insert(f.neighbour);
       }
       if (interior && rank.rank<3) return false;
-      for (const auto& [c,links]:neighbours) if (links.size()>1) {
+      for (int c:neighbours) {
         fv::DirectionRank span;
         bool inside=true;
         for (int j:m.cell_faces[c]) {
@@ -339,9 +297,14 @@ struct JointCavity {
     }
     auto check = [&](int j) {
       auto &f = m.faces[j];
-      auto x = metrics(f, g[j], st.faces[j], *include(f.owner), include(f.neighbour),
+      auto x = metrics(f, st.faces[j], *include(f.owner), include(f.neighbour),
                        cap[j] ? (layer[f.owner] ? 1 : -1) : 0);
       auto old = values(j);
+      // A rejected disk can be revisited as a partial donor union below.
+      // Do not trade its bad cap for a boundary projection outside the
+      // support of the opposite face. A unit skew is one projected radius.
+      if (!col && target>=0 && cap[target] && f.neighbour<0 &&
+          x.fv_skew>std::max(1.,old.fv_skew)+1.e-10) return false;
       const int diff = int(x.ratio < .125) - int(old.ratio < .125);
       jumps += diff;
       if (!cap[j]) back_jumps += diff;
@@ -357,13 +320,12 @@ struct JointCavity {
         break;
       case Mode::cap:
         if (!hard(x) || x.cosine + 1e-10 < std::min(warn, old.cosine) ||
-            x.growth > std::max(2.5, old.growth) || x.skew > std::max(1.25, old.skew) + 1e-10 ||
+            x.growth > std::max(2.5, old.growth) ||
             x.fv_skew > std::max(2.75, old.fv_skew) + 1e-10)
           return false;
         break;
       case Mode::interfaceFit:
         if (!hard(x) || x.cosine + 1.e-9 < std::min(old.cosine, warn) ||
-            x.native + 1.e-9 < std::min(old.native, warn) ||
             x.fv_skew > std::max(2.5, old.fv_skew) + 1.e-9 || x.growth > std::max(2.5, old.growth) + 1.e-9)
           return false;
         break;
@@ -379,7 +341,7 @@ struct JointCavity {
         if (!group.contains(other(j, top)) && !check(j)) return false;
       auto z = face_geometry(m.points, contact.nodes), fg = z;
       fg.centroid = fv::area_center(m, contact.nodes, z);
-      auto x = metrics(contact, z, fg, slab, &merged, 1);
+      auto x = metrics(contact, fg, slab, &merged, 1);
       double r = 0;
       for (int i : col->caps)
         r = std::max(r, values(i).growth);
@@ -619,9 +581,9 @@ struct JointCavity {
     for (int i : star) {
       prev.push_back(values(i));
       auto &q = prev.back();
-      floor = std::min({floor, q.native, q.mass, q.cosine});
+      floor = std::min(floor, q.cosine);
     }
-    Vec3 normal = g[target].normal, Grad = refs ? m.points[v] - state[owner].mass : direction(v, target),
+    Vec3 normal = g[target].normal, Grad = refs ? m.points[v] - state[owner].fv : direction(v, target),
          start = m.points[v];
     auto score = [&]() {
       Jump z;
@@ -751,19 +713,15 @@ struct JointCavity {
         const auto &w = prev[k];
         if (refs) {
           if (!hard(z) || z.cosine + 1.e-10 < std::min(warn, w.cosine) ||
-              z.native + 1.e-10 < std::min(warn, w.native) ||
               z.fv_skew > std::max(2.5, w.fv_skew) + 1.e-10 ||
               z.growth > std::max(2.5, w.growth) + 1.e-10 || (w.ratio >= .125 && z.ratio < .125))
             return false;
         } else if (spacing) {
-          // Several free sites may share the required displacement. An
-          // intermediate proposal must reduce the existing shortfall and
-          // must not introduce a new one anywhere in the one-ring.
+          // An incomplete correction is not an admissible partition.
           constexpr double eps=1.e-10;
-          if (!(z.weight>0 && z.weight+eps>=std::min(w.weight,lim.min_face_weight) &&
+          if (!(hard(z) && z.weight+eps>=std::min(w.weight,lim.min_face_weight) &&
                 z.ratio+eps>=std::min(w.ratio,.125) &&
-                z.skew<=std::max(1.,w.skew)+eps && z.fv_skew<=std::max(2.5,w.fv_skew)+eps &&
-                z.native+eps>=std::min(warn,w.native) && z.mass+eps>=std::min(warn,w.mass) &&
+                z.fv_skew<=std::max(2.5,w.fv_skew)+eps &&
                 z.cosine+eps>=std::min(warn,w.cosine) && z.growth<=std::max(2.5,w.growth)+eps)) return false;
         } else if (support) {
           if (!safe(w, z) || (w.ratio >= .125 && z.ratio < .125)) return false;
@@ -776,7 +734,25 @@ struct JointCavity {
           return false;
         loss += debt(z) - debt(w);
       }
-      return spacing || support || refs || mode == Mode::core || loss < -1.e-8;
+      if (!(spacing || support || refs || mode==Mode::core || loss < -1.e-8)) return false;
+      // Moving a site changes the rows of the neighbouring stencils too.
+      std::set<int> ring;
+      for (int j:star) {
+        const auto& f=m.faces[j]; ring.insert(f.owner);
+        if (f.neighbour>=0) ring.insert(f.neighbour);
+      }
+      for (int c:ring) {
+        fv::DirectionRank rank;
+        bool internal=true;
+        for (int j:m.cell_faces[c]) {
+          int d=other(j,c);
+          if (d<0) {internal=false;break;}
+          rank.add(state[d].fv-state[c].fv);
+          if (rank.rank==3) break;
+        }
+        if (internal && rank.rank<3) return false;
+      }
+      return true;
     };
     const Vec3 axes[] = {{1, 0, 0}, {0, 1, 0}, {0, 0, 1}};
     std::vector<Vec3> dirs{Grad};
@@ -784,6 +760,25 @@ struct JointCavity {
       // The cap normal is frozen. Start with its exact normal projection,
       // then permit a tangential component for an oblique tetrahedron.
       Vec3 inward=normal*(m.faces[target].owner==owner ? 1. : -1.);
+      // For a tetrahedral first row the centroid is exactly H/4 above
+      // the frozen cap. Solve for the smallest admissible apex move instead
+      // of snapping to a step measured in multiples of the shortest edge.
+      // Both proposals are still tested against every incident cell/face.
+      const auto& f=m.faces[target];
+      if (m.cells[owner].type=="tet" && f.nodes.size()==3 &&
+          std::find(f.nodes.begin(),f.nodes.end(),v)==f.nodes.end()) {
+        const auto hit=st.contact(m,target);
+        const double h=owner==f.owner?hit.owner:hit.neighbour;
+        const double t=owner==f.owner?hit.neighbour:hit.owner;
+        const double goal=lim.min_face_weight+.0001;
+        if (hit.valid() && h>t && goal<.5) {
+          const double shift=4.*(h-t*(1.-goal)/goal);
+          if (shift>0 && shift<.28*radius) {
+            if (trial(inward*shift)) return true;
+            if (trial((st.faces[target].centroid-start)*(shift/(4.*h)))) return true;
+          }
+        }
+      }
       dirs={inward, g[target].centroid-start};
       for (const auto& axis:axes) for (double a:{-.5,.5}) dirs.push_back(inward+axis*a);
     } else if (refs) {
@@ -1082,8 +1077,8 @@ struct JointCavity {
         Face f{ring, a, b};
         auto z = face_geometry(m.points, ring), fg = z;
         fg.centroid = fv::area_center(m, ring, z);
-        auto q = metrics(f, z, fg, cm[0], &cm[1], 0);
-        if (!hard(q) || q.cosine < severe + .01 || q.native < severe || q.mass < severe || q.fv_skew > 2.5)
+        auto q = metrics(f, fg, cm[0], &cm[1], 0);
+        if (!hard(q) || q.cosine < severe + .01 || q.fv_skew > 2.5)
           return false;
         high += q.cosine < warn;
         after += debt(q);
@@ -1093,7 +1088,7 @@ struct JointCavity {
         const auto &f = m.faces[i];
         const auto &x = cm[(mask >> k) & 1];
         bool left = group.contains(f.owner);
-        auto u = metrics(f, g[i], st.faces[i], left ? x : state[f.owner],
+        auto u = metrics(f, st.faces[i], left ? x : state[f.owner],
                          f.neighbour < 0 ? nullptr : (left ? &state[f.neighbour] : &x),
                          cap[i] ? (layer[f.owner] ? 1 : -1) : 0);
         auto old = values(i);
@@ -1230,8 +1225,8 @@ struct JointCavity {
     return changes;
   }
   bool hard(const Measures &q) const {
-    return q.weight >= lim.min_face_weight && q.skew < lim.skewness_fail && q.fv_skew < lim.skewness_fail &&
-           q.ratio >= lim.min_volume_ratio && q.cosine > 0 && q.native > 0 && q.mass > 0;
+    return q.weight >= lim.min_face_weight && q.fv_skew < lim.skewness_fail &&
+           q.ratio >= lim.min_volume_ratio && q.cosine > 0;
   }
   bool rescue(const Measures &q, const Measures &x) const {
     if (!hard(x) || x.cosine + 1.e-10 < std::min(q.cosine, severe + .003)) return false;
@@ -1445,7 +1440,7 @@ struct JointCavity {
         u.centroid = fv::area_center(m, f.nodes, r);
         int d = f.neighbour;
         auto b = d < 0 ? nullptr : (affected.contains(d) ? &updated[d] : &state[d]);
-        auto v = metrics(f, r, u, a, b, 0);
+        auto v = metrics(f, u, a, b, 0);
 
         if (c >= int(layer.size()) && v.cosine < .24) return false;
         if (!(v.cosine > severe)) {
@@ -1461,8 +1456,8 @@ struct JointCavity {
             }
           if (!unchanged) return false;
         }
-        if (!(v.native > .08 && v.mass > 0 && v.weight >= lim.min_face_weight &&
-              v.ratio >= lim.min_volume_ratio && v.fv_skew < 3.98 && v.skew < lim.skewness_fail))
+        if (!(v.cosine > .08 && v.weight >= lim.min_face_weight &&
+              v.ratio >= lim.min_volume_ratio && v.fv_skew < 3.98))
           return false;
       }
     return true;
@@ -1728,13 +1723,14 @@ std::size_t restore_shared_lids(PolyMesh &mesh, int max_faces) {
 int place_first_row(PolyMesh& m,int max_faces) {
   Ids seeds;
   const double threshold=Criteria{}.min_face_weight;
-  auto mean=[&](int c){Vec3 x;for(int v:m.cells[c].nodes)x+=m.points[v];return x/m.cells[c].nodes.size();};
-  for (int i=0;i<int(m.faces.size());++i) {
-    const auto& f=m.faces[i];
-    if (f.neighbour<0 || f.nodes.size()!=3 || m.is_layer(f.owner)==m.is_layer(f.neighbour)) continue;
-    const auto g=face_geometry(m.points,f.nodes);
-    const double a=dot(g.normal,g.centroid-mean(f.owner)),b=dot(g.normal,mean(f.neighbour)-g.centroid);
-    if (a>0 && b>0 && std::min(a,b)<threshold*(a+b)) seeds.push_back(i);
+  {
+    const fv::Stencil geometry(m);
+    for (int i=0;i<int(m.faces.size());++i) {
+      const auto& f=m.faces[i];
+      if (f.neighbour<0 || f.nodes.size()!=3 || m.is_layer(f.owner)==m.is_layer(f.neighbour)) continue;
+      const auto x=geometry.contact(m,i);
+      if (x.valid() && x.weight<threshold) seeds.push_back(i);
+    }
   }
   return seeds.empty()?0:JointCavity(m,max_faces).place_first_row(seeds);
 }

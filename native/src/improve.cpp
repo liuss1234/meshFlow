@@ -158,7 +158,9 @@ std::size_t improve_interior(PolyMesh& m,bool protect_corners) {
           for (int i:faces[v]) stencil->update_face(m,i);
           for (int c:cells[v]) stencil->update_cell(m,c);
           for (int i:star) {
-            if (stencil->skew(m,i)>loss.limits.skewness_fail-.02) return false;
+            const auto contact=stencil->contact(m,i);
+            if (!contact.valid() || contact.skew>loss.limits.skewness_fail-.02 ||
+                contact.weight<loss.limits.min_face_weight) return false;
             auto& f=m.faces[i];
             if (f.neighbour<0) continue;
             const auto& g=geom[i];

@@ -105,6 +105,10 @@ void test_joint_caps(bool fine_lid) {
   if (fine_lid) {
     // The outer lid's small triangles would see FV skewness 0.60 -> 3.25.
     // A perfect cap normal does not justify damaging the opposite face.
+    // A partial union of two donors must not sneak through after the
+    // whole disk is rejected: on this fixture it gives boundary skew 2.27.
+    require(after.metrics.max_skewness<=before.metrics.max_skewness+1.e-10,
+            "partial donor merge damaged the opposite boundary");
     require(!stats.joined_columns && !stats.core_cancellations && m.cells.size()==5 &&
             m.polygon_stacks.begin()->second.caps.size()==3,"accepted a bad back face");
     return;

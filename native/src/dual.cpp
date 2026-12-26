@@ -1,6 +1,6 @@
 #include "dual_topology.hpp"
 #include "boundary_ring.hpp"
-#include "fv_stencil.hpp"
+#include "fv_site.hpp"
 #include "meshflow/checks.hpp"
 #include "meshflow/polyhedral.hpp"
 
@@ -9,6 +9,7 @@
 #include <cmath>
 #include <limits>
 #include <map>
+#include <numbers>
 #include <stdexcept>
 #include <set>
 #include <utility>
@@ -382,24 +383,15 @@ PolyMesh split_twisted_faces(PolyMesh mesh,const fv::Stencil& support) {
     if (parts.empty()) continue;
     // A diagonal is not safe just because both subloops wind correctly:
     // a new plane can cut through one of the two volume centres.
-    const auto mean=[&](int c){Vec3 p;for(int v:mesh.cells[c].nodes)p+=mesh.points[v];return p/mesh.cells[c].nodes.size();};
-    const double min_weight=Criteria{}.min_face_weight;
+    const Criteria limits;
     bool legal=true;
     for (const auto& part:parts) {
-      auto g=face_geometry(mesh.points,part);
-      auto valid=[&](Vec3 a,Vec3 b,bool projected){
-        const Vec3 offset=g.centroid-a;
-        const double h=dot(g.normal,offset);
-        if (!(h>0)) return false;
-        if (f.neighbour<0) return !projected || fv::relative_skew(mesh,part,g,offset-g.normal*h,.4*h)<Criteria{}.skewness_fail;
-        const auto d=b-a;
-        const double height=dot(g.normal,d);
-        return height>0 && std::min(h,height-h)>=min_weight*height &&
-          (!projected || fv::relative_skew(mesh,part,g,offset-d*(h/height),.2*norm(d))<Criteria{}.skewness_fail);
-      };
-      if (!valid(mean(f.owner),f.neighbour<0?Vec3{}:mean(f.neighbour),false)) {legal=false;break;}
-      g.centroid=fv::area_center(mesh,part,g);
-      if (!valid(support.centres[f.owner],f.neighbour<0?Vec3{}:support.centres[f.neighbour],true)) {legal=false;break;}
+      const auto g=fv::geometry(mesh,part);
+      const auto x=fv::measure(mesh,part,g,support.centres[f.owner],
+                                f.neighbour<0?nullptr:&support.centres[f.neighbour]);
+      if (!x.valid() || x.weight<limits.min_face_weight || x.skew>=limits.skewness_fail) {
+        legal=false;break;
+      }
     }
     if (!legal) continue;
     std::vector<int> key=f.nodes;
@@ -468,6 +460,57 @@ PolyMesh voronoi_dual_consistent(const PolyMesh& primal,const std::vector<bool>&
   std::fill(fallback.begin(),fallback.end(),true);
   return dual_pass(primal,protected_node,moves,offsets,median_sites,&fallback,nullptr);
 }
+// Select a different barycentric rule only for a rejected dual contact.
+// An uncut tet site touches exactly four active seed stars. A boundary point,
+// clipped edge or residual does not have that stencil and must not move.
+void select_sites(const PolyMesh& primal,const std::vector<int>& seeds,PolyMesh& m,
+                  fv::Stencil& st,const std::vector<Vec3>& moves,std::vector<Vec3>* offsets,
+                  FvGuardStats& stats) {
+  const Criteria q;
+  std::vector<int> weak;
+  std::map<int,std::vector<int>> incident;
+  for (int i=0;i<int(m.faces.size());++i) {
+    const auto& f=m.faces[i];
+    if (f.neighbour<0 || std::max(f.owner,f.neighbour)>=int(seeds.size())) continue;
+    const auto x=st.contact(m,i);
+    if (x.valid() && x.weight>=q.min_face_weight) continue;
+    if (stats.first_face<0) {
+      stats.first_face=i;stats.first_owner=x.owner;stats.first_neighbour=x.neighbour;
+    }
+    weak.push_back(i);
+    for (int v:f.nodes) incident.try_emplace(v);
+  }
+  if (weak.empty()) return;
+  stats.weak_contacts+=weak.size();
+  for (int i=0;i<int(m.faces.size());++i) for (int v:m.faces[i].nodes)
+    if (auto it=incident.find(v);it!=incident.end()) it->second.push_back(i);
+  for (int i:weak) {
+    const auto& f=m.faces[i];
+    const auto old=st.contact(m,i);
+    if (old.valid() && old.weight>=q.min_face_weight) continue;
+    bool accepted=false;
+    for (int v:f.nodes) {
+      fv::SiteTrial site(m,st,v,incident.at(v));
+      if (site.cells.size()!=4 || site.cells.back()>=int(seeds.size())) continue;
+      const auto start=m.points[v];
+      // Convex interpolation toward a primal vertex stays inside its own
+      // parent. Transport the exact same interpolation on the grading field.
+      for (double a:{.03125,.0625,.125,.25,.375}) {
+        for (int c:site.cells) {
+          const int id=seeds[c];
+          if (const char* why=site.propose(start+(primal.points[id]-start)*a,q)) {
+            ++stats.rollbacks[why];continue;
+          }
+          if (offsets) (*offsets)[v]=(*offsets)[v]*(1.-a)+moves.at(id)*a;
+          ++stats.alternate_sites;accepted=true;break;
+        }
+        if (accepted) break;
+      }
+      if (accepted) break;
+    }
+    if (!accepted) ++stats.unresolved;
+  }
+}
 }  // namespace
 
 PolyMesh vertex_dual(const PolyMesh& primal) {
@@ -475,7 +518,8 @@ PolyMesh vertex_dual(const PolyMesh& primal) {
 }
 
 PolyMesh guarded_dual(const PolyMesh& primal,std::size_t& blocked,
-                      const std::vector<Vec3>& moves,std::vector<Vec3>* offsets) {
+                      const std::vector<Vec3>& moves,std::vector<Vec3>* offsets,FvGuardStats* guard_stats) {
+  FvGuardStats scratch;
   if(offsets && moves.size()!=primal.points.size())throw std::invalid_argument("invalid scaffold offsets");
   std::vector<bool> guard(primal.points.size());
   const Criteria limits;
@@ -487,6 +531,7 @@ PolyMesh guarded_dual(const PolyMesh& primal,std::size_t& blocked,
   // volume ratio, a low weight, or another unsupported face. Bound the cost.
   std::set<int> median_sites;
   constexpr int max_rebuilds=9;
+  const double severe=std::cos(80.*std::numbers::pi/180.);
   for (int pass=0;;++pass) {
     auto m=voronoi_dual_consistent(primal,guard,moves,offsets,median_sites);
     // A positive area vector and healthy skew can hide a crossed cap.
@@ -508,7 +553,11 @@ PolyMesh guarded_dual(const PolyMesh& primal,std::size_t& blocked,
         restore|=median_sites.insert(seeds[f.owner]).second;
     }
     if(restore){m={};m=voronoi_dual_consistent(primal,guard,moves,offsets,median_sites);}
-    const fv::Stencil t(m);
+    fv::Stencil t(m);
+    auto finish=[&] {
+      select_sites(primal,seeds,m,t,moves,offsets,guard_stats?*guard_stats:scratch);
+      return split_twisted_faces(std::move(m),t);
+    };
     auto protect=[&](int c) {if (c>=0 && c<active) guard[seeds[c]]=true;};
     for (int i=0;i<int(m.faces.size());++i) {
       const auto& f=m.faces[i];
@@ -524,32 +573,30 @@ PolyMesh guarded_dual(const PolyMesh& primal,std::size_t& blocked,
     }
     if(pass==max_rebuilds){
       if(crossed)throw std::runtime_error("dual leaves a crossed planar boundary ring after rebuild");
-      return split_twisted_faces(std::move(m),t);
+      return finish();
     }
     if (pass) {
       std::vector<int> residual;
       for (int c=0;c<int(primal.cells.size());++c) {
         for (int v:primal.cells[c].nodes) if (previous[v]) {residual.push_back(c);break;}
       }
-      std::vector<double> vol(m.cells.size());
-      std::vector<Vec3> mean(m.cells.size());
-      for (int c=0;c<int(m.cells.size());++c) {
-        for (int v:m.cells[c].nodes) mean[c]+=m.points[v];
-        mean[c]=mean[c]/double(m.cells[c].nodes.size());
-        for (int i:m.cell_faces[c]) {
-          const auto g=face_geometry(m.points,m.faces[i].nodes);
-          vol[c]+=(m.faces[i].owner==c?1:-1)*g.area*dot(g.normal,g.centroid-mean[c])/3;
-        }
-      }
-      for (const auto& f:m.faces) {
+      const auto& vol=t.volumes;
+      for (int i=0;i<int(m.faces.size());++i) {
+        const auto& f=m.faces[i];
         const int a=f.owner,b=f.neighbour;
         if (b<0) continue;
         if (std::min(vol[a],vol[b])<=1.06*limits.min_volume_ratio*std::max(vol[a],vol[b]))
           protect(vol[a]>vol[b]?a:b);
         if (b<active) continue;
-        const auto g=face_geometry(m.points,f.nodes);
-        const auto h=dot(g.normal,mean[b]-mean[a]),r=dot(g.normal,g.centroid-mean[a]);
-        if (std::min(r,h-r)<(limits.min_face_weight+.002)*h) {
+        const auto x=t.contact(m,i);
+        // A newly clipped star can expose a severely oblique side even
+        // with a good weight. Extend protection to the opposite active
+        // seed, not to an entire connected set of residual tetrahedra.
+        if (a<active && x.cosine<severe && !guard[seeds[a]]) {
+          protect(a);
+          if (guard_stats) ++guard_stats->rollbacks["clipped_angle"];
+        }
+        if (!x.valid() || x.weight<limits.min_face_weight+.002) {
           if (a<active) protect(a);
           else for (int id:{a,b}) for (int n:primal.cells.at(residual.at(id-active)).nodes) guard[n]=true;
         }
@@ -558,7 +605,7 @@ PolyMesh guarded_dual(const PolyMesh& primal,std::size_t& blocked,
     const auto count=std::size_t(std::count(guard.begin(),guard.end(),true));
     if(count==blocked){
       if(crossed)throw std::runtime_error("unable to protect crossed planar boundary ring");
-      return split_twisted_faces(std::move(m),t);
+      return finish();
     }
     blocked=count;
   }

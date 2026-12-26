@@ -443,7 +443,13 @@ class DualFit {
       fv_changed=true; refresh();
       for(int c:cells)if(!(stencil.volumes[c]>0))return false;
       for(int i:ring){
-        if(!(stencil.skew(m,i)<=q.skewness_fail-.02))return false;
+        const auto x=stencil.contact(m,i);
+        if(!x.valid() || x.skew>q.skewness_fail-.02 || x.weight<q.min_face_weight)return false;
+        const auto& f=m.faces[i];
+        if (f.neighbour>=0) {
+          const auto a=stencil.volumes[f.owner],b=stencil.volumes[f.neighbour];
+          if (!(std::min(a,b)>=q.min_volume_ratio*std::max(a,b))) return false;
+        }
         if((layer || goals) && !(support_cos(i)+1e-12>=std::min(warn,fv_cos[i])))return false;
       }
       if(layer || goals)for(int i:ring)fv_cos[i]=support_cos(i);

@@ -10,7 +10,6 @@
 #include "fv_stencil.hpp"
 #include "meshflow/polyhedral.hpp"
 #include "ordered_nodes.hpp"
-#include "volume_moments.hpp"
 
 namespace meshflow {
 namespace {
@@ -20,6 +19,7 @@ class LayerCore {
   PolyMesh& m;
   const int limit;
   const Criteria criteria;
+  FvGuardStats* stats;
   // Center tests follow checks.cpp. Reserve a buffer; never accept a
   // lower weight or a larger angle merely to reach a target cell count.
   static constexpr int geometry_only = -2;
@@ -29,7 +29,10 @@ class LayerCore {
                            std::numbers::pi / 180.);
   std::vector<int> label;
   std::vector<std::vector<int>> group;
-  std::vector<Vec3> center, centroid, atom_moment;
+  std::vector<Vec3> center;
+  std::vector<fv::CellMoment> atoms;
+  mutable std::vector<fv::CellMoment> cache;
+  mutable std::vector<bool> dirty;
   std::vector<FaceGeometry> geom;
   std::vector<bool> fixed, busy;
   int opposite(int f, int c) const {
@@ -44,14 +47,27 @@ class LayerCore {
     for (int v : nodes) sum += m.points[v];
     return sum / static_cast<double>(nodes.size());
   }
-  std::vector<double> volumes, atom_volume;
+  // Labels are tentative. Cache only until the next move (including undo).
+  // In particular, do not sum the old centroids of warped donor cells.
+  fv::CellMoment moment(int c) const {
+    if (group[c].size()==1) return atoms[group[c].front()];
+    if (dirty[c]) {
+      std::vector<FaceGeometry> skin;
+      for (int a:group[c]) for (int i:m.cell_faces[a]) {
+        const int b=opposite(i,a);
+        if (b>=0 && label[b]==c) continue;
+        auto& g=skin.emplace_back(geom[i]);
+        if (m.faces[i].owner!=a) g.normal=g.normal*(-1.);
+      }
+      cache[c]=fv::moment(skin.size(),[&](std::size_t k){return skin[k];});
+      dirty[c]=false;
+    }
+    return cache[c];
+  }
+  double veto() const {if (stats) ++stats->layer_vetoes;return 0.;}
   void update(int c) {
-    volumes[c] = 0.;
-    for (int a : group[c]) volumes[c] += atom_volume[a];
+    dirty[c]=true;
     if (group[c].empty()) return;
-    Vec3 moment;
-    for (int a : group[c]) moment += atom_moment[a];
-    centroid[c] = moment / volumes[c];
     if (group[c].size() == 1) {
       center[c] = mean(m.cells[group[c][0]].nodes);
       return;
@@ -68,6 +84,10 @@ class LayerCore {
     double skin = 0., volume = 0., cosine = 1., weight = .5, skew = 0.;
     std::vector<int> faces, vertices;
     const Vec3 p = center[c];
+    const auto here=moment(c);
+    fv::DirectionRank rank;
+    bool internal=true;
+    if (!(here.volume>0)) return veto();
     for (int a : group[c])
       for (int i : m.cell_faces[a]) {
         int b = opposite(i, a), d = b < 0 ? -1 : label[b];
@@ -75,42 +95,39 @@ class LayerCore {
         const auto& f = m.faces[i];
         const auto& g = geom[i];
         const Vec3 n = g.normal * (a == f.owner ? 1. : -1.), r = g.centroid - p;
-        // In a non-symmetric aggregate the volume centroid can cross a
-        // face even when the mean of its vertices is on the correct side.
-        const auto offset = g.centroid - centroid[c];
-        const double projected = dot(n, offset);
-        if (!(projected > 1.e-6 * norm(offset))) return 0.;
-        // Do not create a long aggregate whose centre projects far outside
-        // the remaining small boundary triangle. No wall point is moved.
-        if (d < 0 && f.nodes.size() == 3 &&
-            fv::relative_skew(m, i, g, offset - n * projected, .4 * projected) > 3.9) return 0.;
-        const double h = dot(n, r);
-        if (!(h > 1.e-6 * norm(r))) return 0.;
-        if (d >= 0 && d != skip && skip != geometry_only) {
-          if (std::min(volumes[c], volumes[d]) <
-              criteria.min_volume_ratio * std::max(volumes[c], volumes[d]))
-            return 0.;
-          const auto delta = centroid[d] - centroid[c];
-          const double height = dot(n, delta), length = norm(delta);
-          if (!(height > (cutoff + .002) * length)) return 0.;
-          // The closest core neighbour should stay in the collar. Avoid
-          // absorbing a second row in the wall-normal direction, even if
-          // the generic interpolation weight would still be acceptable.
-          if (cap_limit>0 && f.nodes.size()==3 && m.cells[b].type=="prism" &&
-              projected > cap_limit * (height - projected)) return 0.;
-          const double t = projected / height;
-          if (std::min(t, 1. - t) < criteria.min_face_weight + .001 ||
-              norm(offset - delta * t) > criteria.skewness_fail * .95 * length)
-            return 0.;
-          const auto v = center[d] - p;
-          const auto L = norm(v), H = dot(v, n);
-          if (!(H > (cutoff + .002) * L)) return 0.;
-          const double alpha = h / H;
-          cosine = std::min(cosine, H / L);
-          weight = std::min(weight, std::min(alpha, 1. - alpha));
-          skew = std::max(skew, norm(r - v * alpha) / L);
-          if (weight < criteria.min_face_weight + .001 || skew > criteria.skewness_fail * .95)
-            return 0.;
+        // The vertex fan is used only for the geometric shape score.
+        const double h=dot(n,r);
+        if (!(h>1.e-6*norm(r))) return 0.;
+        const FaceGeometry outward{g.centroid,n,g.area};
+        if (d<0) {
+          internal=false;
+          const auto x=fv::measure(m,f.nodes,outward,here.centre,nullptr);
+          if (!x.valid() || x.skew>criteria.skewness_fail) return veto();
+        } else if (d!=skip && skip!=geometry_only) {
+          const auto there=moment(d);
+          if (rank.rank<3) rank.add(there.centre-here.centre);
+          if (!(std::min(here.volume,there.volume)>=criteria.min_volume_ratio*
+                std::max(here.volume,there.volume))) return veto();
+          const auto x=fv::measure(m,f.nodes,outward,here.centre,&there.centre);
+          if (!x.valid() || !(x.cosine>cutoff+.002) || x.weight<criteria.min_face_weight+.001 ||
+              x.skew>criteria.skewness_fail*.95) return veto();
+          if (cap_limit>0 && f.nodes.size()==3 && m.cells[b].type=="prism") {
+            if (x.owner>cap_limit*x.neighbour) return veto();
+            constexpr double severe=std::cos(80.*std::numbers::pi/180.);
+            if (x.cosine<severe) {
+              const auto original=fv::measure(m,f.nodes,outward,atoms[a].centre,&atoms[b].centre);
+              if (x.cosine+1.e-10<original.cosine) return veto();
+            }
+          }
+          // Keep the old compact-pair preference as a tie-breaker, not
+          // another interpolation/quality gate based on vertex averages.
+          const auto span=center[d]-p;
+          const double H=dot(n,span),L=norm(span);
+          if (!(H>0)) return veto();
+          const double alpha=h/H;
+          cosine=std::min(cosine,H/L);
+          weight=std::min(weight,std::min(alpha,1.-alpha));
+          skew=std::max(skew,norm(r-span*alpha)/L);
         }
         skin += g.area;
         volume += g.area * h / 3;
@@ -118,6 +135,7 @@ class LayerCore {
         for (int v : f.nodes)
           if (std::find(vertices.begin(), vertices.end(), v) == vertices.end()) vertices.push_back(v);
       }
+    if (skip==-1 && internal && rank.rank<3) return veto();
     if (int(faces.size()) > limit || faces.size() < 6) return 0.;
     for (int a : group[c])
       for (int v : m.cells[a].nodes)
@@ -218,6 +236,10 @@ class LayerCore {
     if (ok)
       for (int d : donors)
         if (!group[d].empty() && !assess(d)) ok = false;
+    // A recursive augmenting path may also have changed a donor not in
+    // chosen. Revalidate the final labels together before releasing undo.
+    for (const auto& [id,previous]:saved)
+      if (ok && !group[id].empty() && !assess(id)) ok=false;
     ok = ok && assess(c) > 0;
     busy[c] = false;
     tracking = false;
@@ -295,25 +317,22 @@ class LayerCore {
   }
 
  public:
-  LayerCore(PolyMesh& mesh, int max_faces, bool warn, bool grade)
-      : m(mesh), limit(max_faces), avoid_warnings(warn), cap_limit(grade?10.:0.) {
+  LayerCore(PolyMesh& mesh, int max_faces, bool warn, bool grade,FvGuardStats* guard)
+      : m(mesh), limit(max_faces), stats(guard), avoid_warnings(warn), cap_limit(grade?10.:0.) {
+    cache.resize(m.cells.size());dirty.assign(m.cells.size(),true);
     geom.reserve(m.faces.size());
-    for (const auto& f : m.faces) geom.push_back(face_geometry(m.points, f.nodes));
-    for (int c = 0; c < int(m.cells.size()); ++c) {
-      const auto& cell = m.cells[c];
-      const Vec3 p = mean(cell.nodes);
-      double V = 0;
-      for (int i : m.cell_faces[c]) {
-        const auto& g = geom[i];
-        V += (m.faces[i].owner == c ? 1 : -1) * g.area * dot(g.normal, g.centroid - p) / 3.;
-      }
-      volumes.push_back(V);
-      atom_volume.push_back(V);
+    for (const auto& f:m.faces) geom.push_back(fv::geometry(m,f.nodes));
+    for (int c=0;c<int(m.cells.size());++c) {
+      const auto& cell=m.cells[c];
+      const auto& shell=m.cell_faces[c];
+      atoms.push_back(fv::moment(shell.size(),[&](std::size_t k) {
+        const int i=shell[k];auto g=geom[i];
+        if (m.faces[i].owner!=c) g.normal=g.normal*(-1.);
+        return g;
+      }));
       label.push_back(c);
       group.push_back({c});
-      center.push_back(p);
-      centroid.push_back(cell.type == "tet" ? p : volume_center(m, c, p));
-      atom_moment.push_back(centroid.back() * V);
+      center.push_back(mean(cell.nodes));
       fixed.push_back(m.transition_cells.contains(c) ||
                       (cell.type != "tet" && cell.type != "polyhedron"));
       busy.push_back(false);
@@ -357,7 +376,7 @@ class LayerCore {
     }
     // Tight grading is a preference, not a reason to strand a tetrahedron.
     // Relax the target only on unresolved cavities. assess() still enforces
-    // both centres, volume, face weight, skewness and non-orthogonality.
+    // volume, face weight, skewness and non-orthogonality.
     if (cap_limit>0 && !avoid_warnings) {
       for (double ratio : {12., 14., 16., 18., 20.}) {
         cap_limit=ratio;
@@ -372,10 +391,10 @@ class LayerCore {
 };
 }  // namespace
 
-void pack_layer_core(PolyMesh& mesh, int max_faces, bool avoid_warnings, bool graded) {
+void pack_layer_core(PolyMesh& mesh, int max_faces, bool avoid_warnings, bool graded,FvGuardStats* guard_stats) {
   if (mesh.layer_depths.empty() || mesh.cells.size() != mesh.cell_faces.size())
     throw std::invalid_argument("layer core requires joined mesh and layer addressing");
   if (max_faces < 6) return;
-  LayerCore(mesh, max_faces, avoid_warnings, graded).run();
+  LayerCore(mesh, max_faces, avoid_warnings, graded,guard_stats).run();
 }
 }  // namespace meshflow

@@ -22,7 +22,6 @@
 #include <nlohmann/json.hpp>
 
 #include "meshflow/mesh.hpp"
-#include "volume_moments.hpp"
 
 namespace meshflow {
 namespace {
@@ -318,16 +317,16 @@ void measure_layers(CheckReport& report,const PolyMesh& mesh,const std::vector<V
       if (auto it=mesh.polygon_stacks.find(f);it!=mesh.polygon_stacks.end()) {
         const auto& stack=it->second;
         heights.push_back(dot(fc[f]-fc[stack.bases.at(1)],normals[f]));
-        distances.push_back(dot(fc[f]-volume_center(mesh,id,centers[id]),normals[f]));
+        distances.push_back(dot(fc[f]-centers[id],normals[f]));
         ++s.columns;
         stacks.emplace_back(f,static_cast<int>(stack.cells.size()));
         last=stack.cells.back();
-        const auto c=volume_center(mesh,last,centers[last]);
+        const auto c=centers[last];
         for (int j:stack.caps) {
           const auto& top=mesh.faces[j];
           const int far=top.owner==last?top.neighbour:top.owner;
           const auto normal=normals[j]*(top.owner==last?1.:-1.);
-          const double from=dot(fc[j]-c,normal),to=dot(volume_center(mesh,far,centers[far])-fc[j],normal);
+          const double from=dot(fc[j]-c,normal),to=dot(centers[far]-fc[j],normal);
           if (from>0 && to>0) {
             ratios.push_back(to/from);
             if (to/from>s.max_transition_ratio) {s.max_transition_ratio=to/from;s.worst_transition_face=j;}
@@ -346,7 +345,7 @@ void measure_layers(CheckReport& report,const PolyMesh& mesh,const std::vector<V
         if (next<0) break;
         if (!n) {
           heights.push_back(dot(fc[f]-fc[next],normals[f]));
-          distances.push_back(dot(fc[f]-volume_center(mesh,id,centers[id]),normals[f]));
+          distances.push_back(dot(fc[f]-centers[id],normals[f]));
           ++s.columns;
         }
         ++n; last=id; cap=next;
@@ -357,8 +356,8 @@ void measure_layers(CheckReport& report,const PolyMesh& mesh,const std::vector<V
       const int expected=variable?(mesh.layer_depths.contains(f)?mesh.layer_depths.at(f):0):target;
       if (n>0 && (!known || n==expected)) {
         const auto normal=normals[cap]*(mesh.faces[cap].owner==last?1.:-1.);
-        const double from=dot(fc[cap]-volume_center(mesh,last,centers[last]),normal);
-        const double to=dot(volume_center(mesh,id,centers[id])-fc[cap],normal);
+        const double from=dot(fc[cap]-centers[last],normal);
+        const double to=dot(centers[id]-fc[cap],normal);
         if (from>0 && to>0) {
           const double ratio=to/from;
           ratios.push_back(ratio);
@@ -516,7 +515,9 @@ CheckReport check_mesh(const PolyMesh& mesh, const Criteria& criteria,int target
       throw std::invalid_argument("invalid owner/neighbour for face "+std::to_string(index));
     for (int v:f.nodes) if (v<0 || static_cast<std::size_t>(v)>=mesh.points.size())
       throw std::invalid_argument("invalid point index on face "+std::to_string(index));
-    const FaceGeometry geometry = face_geometry(mesh.points, mesh.faces[index].nodes);
+    const FaceGeometry geometry = fv::geometry(mesh,f.nodes);
+    if (!std::isfinite(geometry.area) || !std::isfinite(norm(geometry.centroid)))
+      throw std::invalid_argument("non-finite face geometry: "+std::to_string(index));
     centroids[index] = geometry.centroid;
     normals[index] = geometry.normal;
     areas[index] = geometry.area;
@@ -559,21 +560,19 @@ CheckReport check_mesh(const PolyMesh& mesh, const Criteria& criteria,int target
   std::vector<std::vector<std::vector<int>>> oriented_faces(cell_count);
   geometry_slots(cell_count, [&](std::size_t index) {
     const Cell& cell = mesh.cells[index];
-    std::vector<int> unique = cell.nodes;
-    std::sort(unique.begin(), unique.end());
-    unique.erase(std::unique(unique.begin(), unique.end()), unique.end());
-    Vec3 center;
-    for (int node : unique) {
-      if (node >= 0 && static_cast<std::size_t>(node) < mesh.points.size()) {
-        center += mesh.points[static_cast<std::size_t>(node)];
-      }
-    }
-    if (!unique.empty()) {
-      center = center / static_cast<double>(unique.size());
-    }
-    cell_centroids[index] = center;
-    oriented_faces[index] = stored_cell_faces(mesh, index, cell);
-    volumes[index] = shell_volume(mesh.points, oriented_faces[index],center);
+    oriented_faces[index] = stored_cell_faces(mesh,index,cell);
+    const auto& skin=oriented_faces[index];
+    const auto x=fv::moment(skin.size(),[&](std::size_t k) {
+      if (index>=mesh.cell_faces.size() || mesh.cell_faces[index].empty())
+        return fv::geometry(mesh,skin[k]);
+      if (mesh.cell_faces[index].size()!=skin.size()) throw std::invalid_argument("invalid shell address");
+      const int i=mesh.cell_faces[index][k];
+      return FaceGeometry{centroids[i],normals[i]*(mesh.faces[i].owner==int(index)?1.:-1.),areas[i]};
+    });
+    if (!std::isfinite(x.volume) || !std::isfinite(norm(x.centre)))
+      throw std::invalid_argument("non-finite cell moment: "+std::to_string(index));
+    cell_centroids[index]=x.centre;
+    volumes[index]=x.volume;
   });
 
   // Fluent 风格正交质量 Orthogonal Quality（OQ）：对每个单元取所有面：
@@ -835,62 +834,44 @@ CheckReport check_mesh(const PolyMesh& mesh, const Criteria& criteria,int target
   std::size_t skew_samples=0;
   double weight_min = 1.0;
   double volume_ratio_min = std::numeric_limits<double>::infinity();
-  for (std::size_t index = 0; index < face_count; ++index) {
-    const Face& face = mesh.faces[index];
-    if (face.neighbour < 0 || face.owner < 0 || areas[index] <= 0.0 ||
-        static_cast<std::size_t>(face.owner) >= cell_count ||
-        static_cast<std::size_t>(face.neighbour) >= cell_count) {
-      continue;
+  std::vector<int> unsupported;
+  for (std::size_t index=0;index<face_count;++index) {
+    const Face& face=mesh.faces[index];
+    if (!(areas[index]>0)) continue;
+    const FaceGeometry g{centroids[index],normals[index],areas[index]};
+    const auto q=fv::measure(mesh,face.nodes,g,cell_centroids[face.owner],
+                             face.neighbour<0 ? nullptr : &cell_centroids[face.neighbour]);
+    if (!q.valid()) unsupported.push_back(int(index));
+    else {
+      skew_max=std::max(skew_max,q.skew);
+      report.metrics.skew_faces_over_limit+=q.skew>criteria.skewness_fail;
+      skew_sum+=q.skew; ++skew_samples;
+      worst.record("skewness",q.skew,int(index));
+      if (face.neighbour>=0) {
+        report.metrics.low_weight_faces+=q.weight<criteria.min_face_weight;
+        weight_min=std::min(weight_min,q.weight);
+        worst.record("face_weight",q.weight,int(index));
+      }
     }
-    const Vec3 direction =
-        cell_centroids[static_cast<std::size_t>(face.neighbour)] -
-        cell_centroids[static_cast<std::size_t>(face.owner)];
-    const double distance = norm(direction);
-    if (distance <= 0.0) {
-      continue;
-    }
-    const Vec3 normal = normals[index];
-    const double cosine = std::clamp(dot(normal, direction) / distance, -1.0, 1.0);
-    const double angle = std::acos(cosine) * kRadToDeg;
-    non_ortho_max = std::max(non_ortho_max, angle);
-    non_ortho_total += angle;
-    if (angle > criteria.non_orthogonal_warn) ++non_ortho_warnings;
-    if (angle > criteria.non_orthogonal_fail) {
-      ++non_ortho_violations;
-    }
-    worst.record("non_orthogonality", angle, static_cast<int>(index));
-
-    const double plane_cosine = dot(normal, direction);
-    if (std::abs(plane_cosine) > 0.0) {
-      const double parameter =
-          dot(normal, centroids[index] - cell_centroids[static_cast<std::size_t>(face.owner)]) /
-          plane_cosine;
-      const Vec3 intersection =
-          cell_centroids[static_cast<std::size_t>(face.owner)] + direction * parameter;
-      const double skew = norm(centroids[index] - intersection) / distance;
-      skew_max = std::max(skew_max, skew);
-      report.metrics.skew_faces_over_limit+=skew>criteria.skewness_fail;
-      skew_sum+=skew; ++skew_samples;
-      worst.record("skewness", skew, static_cast<int>(index));
-
-      double weight =
-          dot(normal, centroids[index] - cell_centroids[static_cast<std::size_t>(face.owner)]) /
-          plane_cosine;
-      weight = std::clamp(weight, 0.0, 1.0);
-      weight = std::min(weight, 1.0 - weight);
-      report.metrics.low_weight_faces+=weight<criteria.min_face_weight;
-      weight_min = std::min(weight_min, weight);
-      worst.record("face_weight", weight, static_cast<int>(index));
-    }
-
-    const double owner_volume = std::abs(volumes[static_cast<std::size_t>(face.owner)]);
-    const double neighbour_volume = std::abs(volumes[static_cast<std::size_t>(face.neighbour)]);
+    if (face.neighbour<0) continue;
+    const double angle=std::acos(q.cosine)*kRadToDeg;
+    non_ortho_max=std::max(non_ortho_max,angle);
+    non_ortho_total+=angle;
+    if (angle>criteria.non_orthogonal_warn) ++non_ortho_warnings;
+    if (angle>criteria.non_orthogonal_fail) ++non_ortho_violations;
+    worst.record("non_orthogonality",angle,int(index));
+    const double owner_volume=volumes[face.owner], neighbour_volume=volumes[face.neighbour];
+    if (!(owner_volume>0 && neighbour_volume>0)) continue;
     if (std::max(owner_volume, neighbour_volume) > 0.0) {
       const double ratio = std::min(owner_volume, neighbour_volume) /
                            std::max(owner_volume, neighbour_volume);
       volume_ratio_min = std::min(volume_ratio_min, ratio);
       worst.record("volume_ratio", ratio, static_cast<int>(index));
     }
+  }
+  if (!unsupported.empty()) {
+    auto v=make_violation("fv_face_support","error",0.,double(unsupported.size()),"count");
+    v.count=int(unsupported.size()); v.sample=trunced(unsupported); violations.push_back(v);
   }
   const double non_ortho_avg =
       non_ortho_total / static_cast<double>(std::max<long long>(1, internal_faces));
@@ -958,7 +939,7 @@ CheckReport check_mesh(const PolyMesh& mesh, const Criteria& criteria,int target
       if (geometry.area <= 0.0) {
         continue;
       }
-      const Vec3 direction = geometry.centroid - cell_centroids[index];
+      const Vec3 direction = fv::area_center(mesh,face,geometry) - cell_centroids[index];
       const double length = norm(direction);
       if (length <= 0.0) {
         continue;
@@ -1295,8 +1276,8 @@ CheckReport product_report(const PolyMesh& mesh, CheckReport report) {
     const std::string label=boundary?"boundary":"internal";
     extra[label]={{"maximum",worst},{"worst_face",id},{"over_limit",count},{"invalid",invalid},
                   {"over_limit_sample",high},{"invalid_sample",unsupported}};
-    if (count) fail("fv_"+label+"_skew",limit,worst,count,high);
-    if (invalid) fail("fv_"+label+"_support",0,invalid,invalid,unsupported);
+    if (count && !report.metrics.skew_faces_over_limit) fail("fv_"+label+"_skew",limit,worst,count,high);
+    if (invalid && report.pass) fail("fv_"+label+"_support",0,invalid,invalid,unsupported);
     skew_ok &= !count && !invalid;
   }
   // Purely internal cells must span 3D without inventing boundary samples.
@@ -1462,6 +1443,7 @@ std::string CheckReport::to_json() const {
     entry["sample"] = violation.sample;
     violations_json.push_back(entry);
   }
+  root["fv_convention"]="projected-area/signed-pyramids/mean-of-face-centres/v1";
   root["violations"] = violations_json;
 
   json worst_json = json::object();

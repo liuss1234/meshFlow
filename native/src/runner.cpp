@@ -387,7 +387,12 @@ json prism_json(const PrismStats& layers) {
 }
 
 json grading_json(const GradingStats& s) {
-  return {{"slope",s.slope},{"tet_trial_sites",s.trial_sites},{"accepted_dual_updates",s.dual_moves},
+  const auto& v=s.fv_guard;
+  json guard{{"weak_contacts",v.weak_contacts},{"alternate_sites",v.alternate_sites},
+             {"unresolved",v.unresolved},{"rollback_reasons",v.rollbacks},{"layer_vetoes",v.layer_vetoes}};
+  if (v.first_face>=0) guard["first_weak_before_ordering"]={{"face",v.first_face},
+      {"owner_m",v.first_owner},{"neighbour_m",v.first_neighbour}};
+  return {{"fv_guard",guard},{"slope",s.slope},{"tet_trial_sites",s.trial_sites},{"accepted_dual_updates",s.dual_moves},
           {"joint_columns",s.joined_columns},{"core_cancellations",s.core_cancellations},
           {"crest_splits",s.crest_splits},{"repartitions",s.repartitions},{"adaptive_caps",s.adaptive_caps},
           {"angular_moves",s.angular_moves},{"with_tet_stencil",s.from_scaffold},{"rejected_dual_updates",s.vetoed}};

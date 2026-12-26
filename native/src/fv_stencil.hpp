@@ -56,8 +56,67 @@ inline double relative_skew(const PolyMesh& m,int i,const FaceGeometry& g,Vec3 t
   return relative_skew(m,m.faces[i].nodes,g,tangent,radius);
 }
 
-// Independent finite-volume stencil. Keep the native vertex-mean checks too:
-// a solver integrating polygon moments may see a different support plane.
+// Shared by the tentative partition, the final mesh and polyMesh readback.
+// A vertex average is not the moment of an asymmetric (or warped) face.
+inline FaceGeometry geometry(const PolyMesh& m,const std::vector<int>& loop) {
+  auto g=face_geometry(m.points,loop);
+  g.centroid=area_center(m,loop,g);
+  return g;
+}
+
+struct CellMoment { Vec3 centre; double volume=0; };
+// get(i) supplies an OUTWARD face. Use the same local reference even when
+// an internal contact disappears: summing old moments is inexact on warped skins.
+template<class Get> CellMoment moment(std::size_t count, Get get) {
+  if (!count) return {};
+  const Vec3 anchor=get(0).centroid;
+  Vec3 delta;
+  for (std::size_t k=1;k<count;++k) delta+=get(k).centroid-anchor;
+  const Vec3 ref=anchor+delta/double(count);
+  Vec3 first;
+  double sum=0;
+  for (std::size_t k=0;k<count;++k) {
+    const auto g=get(k);
+    const Vec3 d=g.centroid-ref;
+    const double v=dot(d,g.normal)*g.area;
+    first+=d*v;
+    sum+=v;
+  }
+  // A reversed shell is diagnostic only; keep its signed volume.
+  return {sum!=0 ? ref+first*(.75/sum) : ref,sum/3};
+}
+
+struct Contact {
+  double owner=0, neighbour=0, cosine=1, weight=-1;
+  double skew=std::numeric_limits<double>::infinity();
+  bool valid() const {return weight>=0 && std::isfinite(skew);}
+};
+inline Contact measure(const PolyMesh& m,const std::vector<int>& loop,const FaceGeometry& g,
+                       Vec3 a,const Vec3* b) {
+  Contact q;
+  const Vec3 offset=g.centroid-a;
+  q.owner=dot(offset,g.normal);
+  if (!(g.area>0 && std::isfinite(g.area) && std::isfinite(q.owner))) return q;
+  if (!b) {
+    if (!(q.owner>0)) return q;
+    q.weight=.5; // boundary has no interpolation partner
+    q.skew=relative_skew(m,loop,g,offset-g.normal*q.owner,.4*q.owner);
+    return q;
+  }
+  const Vec3 span=*b-a;
+  const double length=norm(span);
+  q.neighbour=dot(*b-g.centroid,g.normal);
+  const double height=q.owner+q.neighbour;
+  if (!(length>0 && std::isfinite(length) && std::isfinite(height))) return q;
+  // Preserve reversed angles for diagnostics. Never fold a negative support
+  // into a plausible interpolation weight, even if the centre span is positive.
+  q.cosine=std::clamp(height/length,-1.,1.);
+  if (!(q.owner>0 && q.neighbour>0)) return q;
+  q.weight=std::min(q.owner,q.neighbour)/height;
+  q.skew=relative_skew(m,loop,g,offset-span*(q.owner/height),.2*length);
+  return q;
+}
+
 struct Stencil {
   std::vector<FaceGeometry> faces;
   std::vector<Vec3> centres;
@@ -67,45 +126,23 @@ struct Stencil {
     for (int c=0;c<int(centres.size());++c) update_cell(m,c);
   }
   void update_face(const PolyMesh& m,int i) {
-    auto& g=faces[i];
-    g=face_geometry(m.points,m.faces[i].nodes);
-    g.centroid=area_center(m,i,g);
+    faces[i]=geometry(m,m.faces[i].nodes);
   }
   void update_cell(const PolyMesh& m,int c) {
-    const auto& shell=m.cell_faces[c];
-    const Vec3 anchor=faces[shell.front()].centroid;
-    Vec3 delta;
-    for (int i:shell) delta+=faces[i].centroid-anchor;
-    const auto ref=anchor+delta/double(shell.size());
-    Vec3 moment;
-    double weight=0;
-    for (int i:shell) {
-      const auto& g=faces[i];
-      const auto d=g.centroid-ref;
-      const double w=dot(d,g.normal)*g.area*(m.faces[i].owner==c?1.:-1.);
-      moment+=d*w;
-      weight+=w;
-    }
-    volumes[c]=weight/3;
-    centres[c]=weight>0?ref+moment*(.75/weight):ref;
+    const auto& shell=m.cell_faces.at(c);
+    const auto x=moment(shell.size(),[&](std::size_t k) {
+      const int i=shell[k];
+      auto g=faces.at(i);
+      if (m.faces[i].owner!=c) g.normal=g.normal*(-1.);
+      return g;
+    });
+    volumes[c]=x.volume;
+    centres[c]=x.centre;
   }
-  // Tangential displacement relative to the polygon support radius along
-  // that displacement. A projection outside the cell is never admissible.
-  double skew(const PolyMesh& m,int i) const {
-    const auto& f=m.faces[i];const auto& g=faces[i];
-    const auto u=g.centroid-centres[f.owner];
-    const double height=dot(u,g.normal);
-    if (!(height>0)) return std::numeric_limits<double>::infinity();
-    Vec3 tangent=u-g.normal*height;
-    double radius=.4*height;
-    if (f.neighbour>=0) {
-      const auto span=centres[f.neighbour]-centres[f.owner];
-      const double separation=dot(span,g.normal);
-      if (!(separation>height)) return std::numeric_limits<double>::infinity();
-      tangent=u-span*(height/separation);
-      radius=.2*norm(span);
-    }
-    return relative_skew(m,i,g,tangent,radius);
+  Contact contact(const PolyMesh& m,int i) const {
+    const auto& f=m.faces[i];
+    return measure(m,f.nodes,faces[i],centres[f.owner],f.neighbour<0?nullptr:&centres[f.neighbour]);
   }
+  double skew(const PolyMesh& m,int i) const {return contact(m,i).skew;}
 };
 }  // namespace meshflow::fv

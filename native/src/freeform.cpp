@@ -1244,7 +1244,8 @@ void generate_freeform(const GeometryModel& model,const TessellatedGeometry& sur
     // Match only after joining: the thin outer prism, not a fictitious
     // boundary centroid, determines the actual interpolation weight.
     const auto before=result.mesh.cells.size();
-    pack_layer_core(result.mesh,recipe.polyhedral.max_faces,!recipe.boundary_layer->terminate_at_features,honey);
+    pack_layer_core(result.mesh,recipe.polyhedral.max_faces,!recipe.boundary_layer->terminate_at_features,honey,
+                    result.grading ? &result.grading->fv_guard : nullptr);
     result.agglomeration->merged_pairs=before-result.mesh.cells.size();
     if (recipe.boundary_layer->polygon_walls)
       front.stats.collar_exchanges=balance_residuals(result.mesh,recipe.polyhedral.max_faces);

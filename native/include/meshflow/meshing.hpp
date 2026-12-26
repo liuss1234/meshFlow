@@ -53,6 +53,7 @@ PrismStats insert_prisms(PolyMesh& core, const std::set<std::string>& walls,
                          const BoundaryLayer& layer, double unit_m);
 
 struct GradingStats {
+  FvGuardStats fv_guard;
   double slope=0;
   std::size_t refitted_caps=0, cap_inserts=0;
   std::size_t crest_splits=0, repartitions=0, adaptive_caps=0;

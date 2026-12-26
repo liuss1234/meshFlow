@@ -6,6 +6,7 @@
 #include <vector>
 
 #include "meshflow/checks.hpp"
+#include "../src/fv_stencil.hpp"
 #include "meshflow/polyhedral.hpp"
 #include "meshflow/polymesh.hpp"
 #include "meshflow/surface_check.hpp"
@@ -61,6 +62,31 @@ meshflow::PolyMesh unit_cube(bool inverted) {
   mesh.cell_faces.push_back({0, 1, 2, 3, 4, 5});
   mesh.patches.push_back({"walls", "wall", "wall", 0, 6});
   return mesh;
+}
+
+void test_fv_contact() {
+  using namespace meshflow;
+  auto m=unit_cube(false);
+  // The larger bottom edge pulls the area centre away from the vertex mean.
+  m.points[2].x=.5;
+  const auto& loop=m.faces.front().nodes;
+  const auto g=fv::geometry(m,loop);
+  expect(std::abs(g.centroid.y-4./9.)<1.e-13,"signed area centroid on a trapezoid");
+  Vec3 right{0,0,-19};
+  const auto good=fv::measure(m,loop,g,{0,0,1},&right);
+  expect(good.valid() && std::abs(good.weight-.05)<1.e-14,"1:19 is the weight limit");
+  const auto invalid=fv::measure(m,loop,g,{0,0,-1},&right);
+  expect(!invalid.valid() && invalid.weight<0 && invalid.cosine>0,
+         "positive centre separation cannot hide negative support");
+  // Vertex mean passes at this height, true signed volume moment does not.
+  const double h=.0389;
+  auto pair=from_cells({{0,0,-h},{1,0,-h},{0,1,-h},{0,0,0},{1,0,0},{0,1,0},{0,0,1},{.9,.9,.8}},
+    {{"polyhedron",{3,4,5,6,7},{{3,4,5},{3,4,6},{3,5,6},{4,5,7},{4,6,7},{5,6,7}}},
+     {"prism",{0,1,2,3,4,5},{}}});
+  const auto q=check_mesh(pair);
+  const auto x=fv::Stencil(pair).contact(pair,0);
+  expect(x.valid() && x.weight<.05 && q.metrics.low_weight_faces==1 && !q.pass &&
+         std::abs(q.metrics.min_face_weight-x.weight)<1.e-14,"one FV weight in proposal and final QA");
 }
 
 void test_winding() {
@@ -316,6 +342,7 @@ void test_criteria_json() {
 }  // namespace
 
 int main() {
+  test_fv_contact();
   test_winding();
   test_wedge_sign();
   test_clean_hex();
