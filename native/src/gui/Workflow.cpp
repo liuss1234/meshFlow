@@ -1011,6 +1011,10 @@ QString Workflow::recipeText() const {
     sizing["growth"] = size_growth_->value();
     recipe["sizing"] = sizing;
   }
+  // 并行核心数随每条配方下发到后端（Gmsh / 外部 worker）。
+  if (parallel_threads_ && parallel_threads_->value() > 0) {
+    recipe["parallel"] = QJsonObject{{"threads", parallel_threads_->value()}};
+  }
   if (volume && layers_->currentIndex()) {
     QJsonArray faces;
     for (int id : layerFaces()) faces.append(id);

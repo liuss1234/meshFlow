@@ -376,6 +376,19 @@ Recipe parse_recipe(const std::string& json_text) {
   if (has_value(root, "schema_version")) {
     recipe.schema_version = as_string(field(root, "schema_version"), "schema_version");
   }
+  if (has_value(root, "parallel")) {
+    const json& parallel = field(root, "parallel");
+    if (!parallel.is_object()) fail("parallel must be an object");
+    for (auto it = parallel.begin(); it != parallel.end(); ++it) {
+      if (it.key() != "threads") fail("unknown parallel field: " + it.key());
+    }
+    if (has_value(parallel, "threads")) {
+      const json& threads = field(parallel, "threads");
+      if (!threads.is_number_integer()) fail("parallel.threads must be an integer");
+      if (threads < 1 || threads > 1024) fail("parallel.threads must be between 1 and 1024");
+      recipe.threads = threads.get<int>();
+    }
+  }
   if (has_value(root, "units")) {
     recipe.units = as_string(field(root, "units"), "units");
     check_choice(recipe.units, {"mm", "cm", "m", "in"}, "units");

@@ -1,4 +1,6 @@
 #include "meshflow/checks.hpp"
+#include "meshflow/parallel.hpp"
+#include <future>
 #include "boundary_ring.hpp"
 #include "spatial_grid.hpp"
 
@@ -25,6 +27,23 @@ namespace meshflow {
 namespace {
 
 using json = nlohmann::json;
+
+// Only independent, preallocated geometry slots are written concurrently.
+// Keep topology, thresholds and all reductions in their original index order.
+template<class F>
+void geometry_slots(std::size_t count, F evaluate) {
+  const std::size_t workers = std::min<std::size_t>(parallel_threads(), count / 4096);
+  auto range = [&](std::size_t begin, std::size_t end) {
+    for (std::size_t i = begin; i < end; ++i) evaluate(i);
+  };
+  if (workers < 2) return range(0, count);
+  std::vector<std::future<void>> jobs;
+  jobs.reserve(workers - 1);
+  for (std::size_t w = 1; w < workers; ++w)
+    jobs.push_back(std::async(std::launch::async, range, count * w / workers, count * (w + 1) / workers));
+  range(0, count / workers);
+  for (auto& job : jobs) job.get();  // propagate validation errors to the caller
+}
 
 constexpr double kRadToDeg = 180.0 / 3.14159265358979323846;
 
@@ -489,7 +508,7 @@ CheckReport check_mesh(const PolyMesh& mesh, const Criteria& criteria,int target
   std::vector<Vec3> centroids(face_count);
   std::vector<Vec3> normals(face_count);
   std::vector<double> areas(face_count);
-  for (std::size_t index = 0; index < face_count; ++index) {
+  geometry_slots(face_count, [&](std::size_t index) {
     const auto& f=mesh.faces[index];
     if (f.owner<0 || static_cast<std::size_t>(f.owner)>=cell_count || f.neighbour< -1 ||
         f.neighbour==f.owner || (f.neighbour>=0 && static_cast<std::size_t>(f.neighbour)>=cell_count))
@@ -500,7 +519,7 @@ CheckReport check_mesh(const PolyMesh& mesh, const Criteria& criteria,int target
     centroids[index] = geometry.centroid;
     normals[index] = geometry.normal;
     areas[index] = geometry.area;
-  }
+  });
 
   // 面翘曲角（STAR-CCM+ 网格单元翘曲质量口径）：d = max |(x_i - x_{i+1})·n|，
   // L = sqrt(Area)，warp = 2 atan(d / L)。三角面恒为 0，多边形面反映平面度。
@@ -537,7 +556,7 @@ CheckReport check_mesh(const PolyMesh& mesh, const Criteria& criteria,int target
   std::vector<Vec3> cell_centroids(cell_count);
   std::vector<double> volumes(cell_count, 0.0);
   std::vector<std::vector<std::vector<int>>> oriented_faces(cell_count);
-  for (std::size_t index = 0; index < cell_count; ++index) {
+  geometry_slots(cell_count, [&](std::size_t index) {
     const Cell& cell = mesh.cells[index];
     std::vector<int> unique = cell.nodes;
     std::sort(unique.begin(), unique.end());
@@ -554,7 +573,7 @@ CheckReport check_mesh(const PolyMesh& mesh, const Criteria& criteria,int target
     cell_centroids[index] = center;
     oriented_faces[index] = stored_cell_faces(mesh, index, cell);
     volumes[index] = shell_volume(mesh.points, oriented_faces[index],center);
-  }
+  });
 
   // Fluent 风格正交质量 Orthogonal Quality（OQ）：对每个单元取所有面：
   // 面法向与“单元质心→面质心”单位向量夹角余弦，以及内部面两侧

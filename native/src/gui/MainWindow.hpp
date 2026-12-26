@@ -109,6 +109,7 @@ class MainWindow : public QMainWindow {
   QComboBox* cut_axis_ = nullptr;
   QDoubleSpinBox* cut_mm_ = nullptr;
   QSpinBox* poly_index_ = nullptr;
+  QSpinBox* parallel_threads_ = nullptr;  // 顶部工具栏“并行核心数”
   std::vector<int> poly_cells_;
   QLineEdit* filter_ = nullptr;
   QAction* demo_action_ = nullptr;

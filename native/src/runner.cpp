@@ -26,6 +26,7 @@
 #include "meshflow/export.hpp"
 #include "meshflow/geometry.hpp"
 #include "meshflow/meshing.hpp"
+#include "meshflow/parallel.hpp"
 #include "meshflow/recipe.hpp"
 
 namespace meshflow {
@@ -495,8 +496,10 @@ RunResult run_multiregion_impl(const std::filesystem::path& recipe_path, const R
 }  // namespace
 
 RunResult run_recipe(const std::filesystem::path& recipe_path,
-                     const std::filesystem::path& output_directory) {
-  const Recipe recipe = load_recipe(recipe_path);
+                     const std::filesystem::path& output_directory, int thread_override) {
+  Recipe recipe = load_recipe(recipe_path);
+  if (thread_override > 0) recipe.threads = thread_override;
+  ScopedParallelThreads parallel_threads(recipe.threads);
   if (!recipe.regions.empty()) {
     return run_multiregion_impl(recipe_path, recipe, output_directory);
   }
@@ -788,6 +791,7 @@ struct Assembly {
 Recipe single_region_recipe(const Recipe& parent, const Region& region) {
   Recipe recipe;
   recipe.schema_version = parent.schema_version;
+  recipe.threads = parent.threads;
   recipe.units = parent.units;
   recipe.geometry = region.geometry;
   recipe.algorithm = region.algorithm;

@@ -11,6 +11,7 @@
 #include <limits>
 #include <stdexcept>
 
+#include "meshflow/parallel.hpp"
 #include "meshflow/providers.hpp"
 #include "gmsh_adapter.hpp"
 namespace meshflow {
@@ -247,6 +248,7 @@ TessellatedGeometry skin_from_provider(const GeometryModel& model,const Recipe& 
 }  // namespace
 
 TessellatedGeometry generate_surface_mesh(const GeometryModel& model, const Recipe& recipe) {
+  ScopedParallelThreads threads_guard(recipe.threads);
   MeshResult settings;init(model,recipe,settings);
   auto resolved=resolve_selections(model,recipe);
   auto field=backend::sizes(model,recipe,resolved,settings);
@@ -422,6 +424,8 @@ static MeshResult generate_impl(const GeometryModel& model, const Recipe& recipe
 
 MeshResult generate_mesh(const GeometryModel& model,const Recipe& recipe,const backend::Resolved& resolved){
   const auto start=std::chrono::steady_clock::now();
+  // 配方指定线程数时，仅在本体网格生成期间覆盖全局设置，退出自动恢复。
+  ScopedParallelThreads threads_guard(recipe.threads);
   auto result=generate_impl(model,recipe,resolved);
   providers::capture(result.mesh,"final");
   backend::record(result,{{"protocol",1},{"skip_optional_repairs",providers::options().skip_joint},{"meshing_seconds",std::chrono::duration<double>(std::chrono::steady_clock::now()-start).count()}});

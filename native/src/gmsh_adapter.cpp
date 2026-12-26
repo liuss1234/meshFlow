@@ -1,6 +1,7 @@
 #include "gmsh_adapter.hpp"
 #include "round.hpp"
 #include "spatial_grid.hpp"
+#include "meshflow/parallel.hpp"
 #include "meshflow/providers.hpp"
 #include <fstream>
 #include <algorithm>
@@ -34,6 +35,12 @@ class GmshSession {
     gmsh::initialize();
     gmsh::option::setNumber("General.Terminal", 0);
     gmsh::option::setNumber("General.Verbosity", 1);
+    // 应用工具栏“并行核心数”设置到 Gmsh 的面/体并行网格算法。
+    const int threads = parallel_threads();
+    gmsh::option::setNumber("General.NumThreads", threads);
+    gmsh::option::setNumber("Mesh.MaxNumThreads1D", threads);
+    gmsh::option::setNumber("Mesh.MaxNumThreads2D", threads);
+    gmsh::option::setNumber("Mesh.MaxNumThreads3D", threads);
   }
   ~GmshSession() {
     try {
@@ -1254,7 +1261,7 @@ struct GmshAdapter final : backend::CadMesher {
       if(engine.volume=="gmsh-frontal")gmsh::option::setNumber("Mesh.Algorithm3D",4);
     }
     std::string version;gmsh::option::getString("General.Version",version);
-    backend::record(result,{{"gmsh_version",version},{"surface",
+    backend::record(result,{{"gmsh_version",version},{"threads",parallel_threads()},{"surface",
         gmsh_hybrid ? "gmsh-pack-recombine" : "gmsh-frontal-delaunay"}});
   }
   TessellatedGeometry surface() override {return surface_from_gmsh(surface_mapping);}

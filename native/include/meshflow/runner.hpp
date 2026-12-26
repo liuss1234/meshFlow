@@ -26,8 +26,8 @@ struct RunResult {
 };
 
 // 配方与输出目录；几何相对路径按配方文件所在目录解析。
-// 多区域配方在原生 runner 尚未实现时明确失败，不产生半成品案例。
+// 单区域与多区域共用运行入口；非零命令行线程数优先于原始配方。
 RunResult run_recipe(const std::filesystem::path& recipe_path,
-                     const std::filesystem::path& output_directory);
+                     const std::filesystem::path& output_directory, int thread_override = 0);
 
 }  // namespace meshflow

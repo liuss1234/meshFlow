@@ -1,4 +1,5 @@
 #include "meshflow/paths.hpp"
+#include "meshflow/parallel.hpp"
 #include <QDialog>
 #include <QDialogButtonBox>
 #include <QComboBox>
@@ -12,6 +13,7 @@
 #include <QButtonGroup>
 #include <QSlider>
 #include <QSpinBox>
+#include <QSettings>
 #include <QDoubleSpinBox>
 #include <QStandardPaths>
 #include <QApplication>
@@ -468,6 +470,25 @@ void MainWindow::buildUi() {
   group(home,"工作区",{flow,outline});
   group(home,"示例",{demo_action_,prism_demo_});
   group(home,"网格任务",{surface,bounds,layers,volume});
+  // 并行核心数：后续所有网格/后端任务统一使用所选线程数。
+  auto* parallel_block = new QWidget;
+  parallel_block->setObjectName("cluster");
+  auto* parallel_col = new QVBoxLayout(parallel_block);
+  parallel_col->setContentsMargins(5,0,6,0); parallel_col->setSpacing(0);
+  parallel_threads_ = new QSpinBox;
+  parallel_threads_->setObjectName("parallelThreads");
+  parallel_threads_->setRange(1, std::max(1, meshflow::hardware_threads()));
+  QSettings preferences(QSettings::IniFormat, QSettings::UserScope, "MeshFlow", "Parallel");
+  parallel_threads_->setValue(preferences.value("threads", meshflow::parallel_threads()).toInt());
+  meshflow::set_parallel_threads(parallel_threads_->value());
+  parallel_threads_->setSuffix(" 线程");
+  parallel_threads_->setToolTip("生成面网格/体网格及后端任务使用的并行核心数（不超过本机逻辑核心数）");
+  parallel_threads_->setFixedHeight(32);
+  parallel_col->addWidget(parallel_threads_, 0, Qt::AlignVCenter);
+  auto* parallel_caption = new QLabel("并行线程数");
+  parallel_caption->setObjectName("caption");
+  parallel_col->addWidget(parallel_caption, 0, Qt::AlignCenter);
+  home->addWidget(parallel_block);
   group(home,"检查与输出",{quality_action_,diagnose_action_,export_action_,vtk_action_});
   home->addStretch();
   auto* view = strip("视图");
@@ -700,6 +721,12 @@ void MainWindow::buildUi() {
   });
   connect(workflow_, &Workflow::surfaceRequested, this, &MainWindow::generateSurface);
   connect(workflow_, &Workflow::volumeRequested, this, &MainWindow::generateVolume);
+  // 并行核心数实时写入全局设置与配方序列化来源。
+  workflow_->setParallelThreadsSpinBox(parallel_threads_);
+  connect(parallel_threads_, &QSpinBox::valueChanged, this, [this](int value) {
+    meshflow::set_parallel_threads(value);
+    QSettings(QSettings::IniFormat, QSettings::UserScope, "MeshFlow", "Parallel").setValue("threads", value);
+  });
   connect(workflow_, &Workflow::qualityRequested, this, &MainWindow::onCheckQuality);
   connect(workflow_, &Workflow::exportRequested, this, &MainWindow::exportMesh);
   connect(workflow_, &Workflow::revertRequested, this, [this](bool showSurface) {

@@ -122,6 +122,8 @@ struct Interface {
 
 struct Recipe {
   Backend backend;
+  // 可选并行线程数（"parallel": {"threads": N}）；0 表示不指定/沿用当前进程设置。
+  int threads = 0;
   std::string schema_version = "1.0";
   std::string units = "mm";
   std::optional<GeometrySpec> geometry;

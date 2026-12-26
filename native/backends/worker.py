@@ -122,7 +122,12 @@ def foam_job(work,req,info):
 
 def main():
     work=Path(sys.argv[1]);req=json.loads((work/'request.json').read_text('utf8'))
+    threads=int(req.get('threads',0) or 0)
+    if threads>0:
+        for key in ('OMP_NUM_THREADS','OPENBLAS_NUM_THREADS','MKL_NUM_THREADS'):
+            os.environ[key]=str(threads)
     start=time.perf_counter();info={'operation':req['op'],'worker_sha256':digest(__file__),'fallback':False}
+    if threads>0:info['threads']=threads
     try:
         if req['op']=='foam':foam_job(work,req,info)
         elif req['op'] in ('fill','occ'):netgen_job(work,req,info)

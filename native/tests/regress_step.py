@@ -74,7 +74,8 @@ def parallel_runs(kit,exe,out,ref,jobs,log):
     import try_mesh as m
     if m.EXE.resolve()!=exe or m.P.resolve()!=kit:raise ValueError('wrong runner or CLI')
     out.mkdir(parents=True,exist_ok=False)
-    lib=exe.with_name('libgmsh.dll')
+    lib=exe.with_name('gmsh.dll')
+    if not lib.is_file():lib=exe.with_name('libgmsh.dll')
     m.write(out/'engine.json',dict(cli=str(exe),cli_sha256=digest(exe),
                                    gmsh_dll_sha256=digest(lib) if lib.is_file() else None))
     def run(item):

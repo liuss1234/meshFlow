@@ -1,9 +1,12 @@
 #include "meshflow/paths.hpp"
+#include "meshflow/parallel.hpp"
 #include "meshflow/providers.hpp"
 #include "../fv_stencil.hpp"
 #include <nlohmann/json.hpp>
 #include <Standard_Failure.hxx>
 #include <algorithm>
+#include <charconv>
+#include <cmath>
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
@@ -28,13 +31,13 @@ void usage() {
                "  meshflow providers\n"
                "  meshflow inspect <polyMesh 目录 | STEP/BREP 文件>\n"
                "  meshflow check   <polyMesh 目录>\n"
-               "  meshflow quality <polyMesh 目录> [--criteria 阈值.json] [--json 报告.json] [--product]\n"
+               "  meshflow quality <polyMesh 目录> [--criteria 阈值.json] [--json 报告.json] [--product] [--threads N]\n"
                "  meshflow export  <polyMesh 目录> <输出.cgns> [--mode qflux|poly|compat]\n"
                "  meshflow export-zones <输出.cgns> <区名> <polyMesh 目录> [<区名> <polyMesh 目录> ...]\n"
                "  meshflow match-size <polyMesh> <contacts.tsv> <new-polyMesh> <max-faces>\n"
                "  meshflow vtk     <polyMesh 目录> <输出.vtk>\n"
-               "  meshflow run     <recipe.json> <输出目录> [--port-front FILE] [--trace-stages DIR] [--no-optional-repair]\n"
-               "  meshflow mesh    <STEP/BREP> <输出目录> [网格尺寸] [单位]\n";
+               "  meshflow run     <recipe.json> <输出目录> [--port-front FILE] [--trace-stages DIR] [--no-optional-repair] [--threads N]\n"
+               "  meshflow mesh    <STEP/BREP> <输出目录> [网格尺寸] [单位] [--threads N]\n";
 }
 
 bool is_geometry_file(const std::filesystem::path& path) {
@@ -185,9 +188,20 @@ int command_export(const std::filesystem::path& directory, const std::filesystem
   return EXIT_SUCCESS;
 }
 
-int command_run(const std::filesystem::path& recipe_path, const std::filesystem::path& output) {
+int thread_argument(const std::vector<std::string>& args, int& index, int previous) {
+  if (previous || ++index >= static_cast<int>(args.size()))
+    throw std::invalid_argument("--threads expects one value, supplied once");
+  const auto& text = args[index];
+  int count = 0;
+  auto [end, error] = std::from_chars(text.data(), text.data()+text.size(), count);
+  if (error != std::errc{} || end != text.data()+text.size() || count < 1 || count > 1024)
+    throw std::invalid_argument("--threads must be an integer between 1 and 1024");
+  return count;
+}
+
+int command_run(const std::filesystem::path& recipe_path, const std::filesystem::path& output, int threads) {
   try {
-    const meshflow::RunResult result = meshflow::run_recipe(recipe_path, output);
+    const meshflow::RunResult result = meshflow::run_recipe(recipe_path, output, threads);
     std::cout << "job " << result.job_id << '\n';
     std::cout << "cells " << result.cells << '\n';
     std::cout << "faces " << result.faces << '\n';
@@ -205,9 +219,11 @@ int command_run(const std::filesystem::path& recipe_path, const std::filesystem:
 }
 
 int command_mesh(const std::filesystem::path& geometry_path, const std::filesystem::path& output,
-                 double size, const std::string& units) {
+                 double size, const std::string& units, int threads = 0) {
   const meshflow::GeometryModel model = meshflow::load_geometry(geometry_path, units);
   meshflow::Recipe recipe;
+  meshflow::ScopedParallelThreads job(threads);
+  recipe.threads = threads;
   recipe.units = units;
   recipe.algorithm = "netgen";
   if (size > 0.0) {
@@ -263,8 +279,10 @@ int main(int argc, char** args) try {
     std::filesystem::path criteria_path;
     std::filesystem::path report_path;
     bool product=false;
+    int threads = 0;
     for (int index = 3; index < argc; ++index) {
       const std::string argument = argv[index];
+      if(argument=="--threads"){threads=thread_argument(argv,index,threads);continue;}
       if(argument=="--product"){product=true;continue;}
       if (argument == "--criteria" && index + 1 < argc) {
         criteria_path = std::filesystem::path(args[++index]);
@@ -275,6 +293,7 @@ int main(int argc, char** args) try {
         return EXIT_FAILURE;
       }
     }
+    meshflow::ScopedParallelThreads job(threads);
     return command_quality(path, criteria_path, report_path,product);
   }
   if (command == "mesh") {
@@ -282,24 +301,40 @@ int main(int argc, char** args) try {
       usage();
       return EXIT_FAILURE;
     }
-    const double size = argc > 4 ? std::atof(argv[4].c_str()) : 0.0;
-    const std::string units = argc > 5 ? argv[5] : "mm";
-    return command_mesh(path, args[3], size, units);
+    int threads = 0;
+    std::vector<std::string> positional;
+    for (int i = 4; i < argc; ++i) {
+      if (argv[i] == "--threads") threads = thread_argument(argv, i, threads);
+      else if (argv[i].starts_with("--") || positional.size() == 2)
+        throw std::invalid_argument("unexpected mesh argument: " + argv[i]);
+      else positional.push_back(argv[i]);
+    }
+    double size = 0;
+    if (!positional.empty()) {
+      const auto& text = positional.front();
+      auto [end, error] = std::from_chars(text.data(), text.data()+text.size(), size);
+      if (error != std::errc{} || end != text.data()+text.size() || !std::isfinite(size) || size < 0)
+        throw std::invalid_argument("invalid mesh size: " + text);
+    }
+    const std::string units = positional.size() == 2 ? positional[1] : "mm";
+    return command_mesh(path, args[3], size, units, threads);
   }
   if (command == "run") {
     if (argc < 4) {
       usage();
       return EXIT_FAILURE;
     }
+    int threads = 0;
     meshflow::providers::Options opts;
     for(int i=4;i<argc;++i){
       if(argv[i]=="--port-front" && i+1<argc)opts.sites=args[++i];
       else if(argv[i]=="--trace-stages" && i+1<argc)opts.trace=args[++i];
       else if(argv[i]=="--no-optional-repair")opts.skip_joint=true;
+      else if(argv[i]=="--threads") threads = thread_argument(argv, i, threads);
       else throw std::invalid_argument("unknown or incomplete run flag: "+argv[i]);
     }
     meshflow::providers::configure(std::move(opts));
-    return command_run(path, args[3]);
+    return command_run(path, args[3], threads);
   }
   if (command == "vtk" && argc == 4) {
     try {

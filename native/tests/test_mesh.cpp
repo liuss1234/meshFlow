@@ -1,10 +1,12 @@
 #include <cmath>
+#include <thread>
 #include <cstdlib>
 #include <iostream>
 #include <string>
 #include <vector>
 
 #include "meshflow/mesh.hpp"
+#include "meshflow/parallel.hpp"
 
 namespace {
 
@@ -86,11 +88,39 @@ void test_face_normal() {
   expect_close(geometry.normal.z, 0.0, 1e-12, "x=0 face normal z");
 }
 
+void test_parallel_threads() {
+  // 全局并行核心数：非法值夹取到 [1, 硬件逻辑核心数]。
+  const int limit = meshflow::hardware_threads();
+  expect(limit >= 1, "hardware_threads at least one");
+  const int original = meshflow::parallel_threads();
+  meshflow::set_parallel_threads(0);
+  expect(meshflow::parallel_threads() == 1, "threads clamp low");
+  meshflow::set_parallel_threads(limit + 1024);
+  expect(meshflow::parallel_threads() == limit, "threads clamp high");
+  meshflow::set_parallel_threads(1);
+  const int chosen = meshflow::parallel_threads();
+  {
+    meshflow::ScopedParallelThreads scope(0);
+    expect(meshflow::parallel_threads() == chosen, "recipe inherit keeps global value");
+  }
+  {
+    meshflow::ScopedParallelThreads scope(limit);
+    expect(meshflow::parallel_threads() == limit, "scoped override applies");
+    int other = 0;
+    std::thread worker([&]{ other = meshflow::parallel_threads(); });
+    worker.join();
+    expect(other == chosen, "a job must not override another thread's default");
+  }
+  expect(meshflow::parallel_threads() == chosen, "scoped override restores previous");
+  meshflow::set_parallel_threads(original);
+}
+
 }  // namespace
 
 int main() {
   test_unit_cube();
   test_face_normal();
+  test_parallel_threads();
   if (failures != 0) {
     std::cerr << failures << " check(s) failed\n";
     return EXIT_FAILURE;

@@ -38,6 +38,8 @@ class Workflow : public QWidget {
   void fail(const QString& error);
   void goTo(int step);
   QString units() const;
+  // 绑定顶部工具栏的“并行核心数”控件；为空则配方不写 parallel 字段。
+  void setParallelThreadsSpinBox(QSpinBox* spin) { parallel_threads_ = spin; }
   bool guided() const { return !standalone_; }
   int currentStep() const;
 
@@ -102,6 +104,7 @@ class Workflow : public QWidget {
   QDoubleSpinBox *maximum_{}, *minimum_{}, *size_growth_{};
   QCheckBox* grade_size_{};
   QSpinBox* max_faces_{};
+  QSpinBox* parallel_threads_ = nullptr;  // 由 MainWindow 工具栏“并行核心数”注入，随配方序列化
   QTableWidget *sizing_{}, *boundaries_{};
   int next_ = Import;
   int reached_ = Import;

@@ -33,6 +33,7 @@
 #include "Viewport.hpp"
 #include "Section.hpp"
 #include <cmath>
+#include "meshflow/parallel.hpp"
 #include "meshflow/recipe.hpp"
 
 namespace {
@@ -65,6 +66,11 @@ int main(int argc, char** argv) {
     auto* tasks = window.findChild<QTreeWidget*>("workflowTree");
     auto* run = window.findChild<QPushButton*>("runTask");
     auto* local = window.findChild<QTableWidget*>("localSizes");
+    auto* threads = window.findChild<QSpinBox*>("parallelThreads");
+    require(threads != nullptr && threads->minimum() == 1 &&
+            threads->maximum() == meshflow::hardware_threads() &&
+            threads->value() == meshflow::parallel_threads(),
+            "top ribbon parallel thread control missing");
     auto* view = window.findChild<Viewport*>();
     auto* tree = window.findChild<QTreeWidget*>("modelTree");
     auto* bounds = window.findChild<QTableWidget*>("boundaryTypes");
@@ -134,7 +140,18 @@ int main(int argc, char** argv) {
     grade->setChecked(true);
     require(growth->isEnabled() && growth->value()==1.10,"growth control not active");
     grade->setChecked(false);
+    // Observe the real transition after importing the CAD and validating local sizes.
+    const int selected = std::min(3, meshflow::hardware_threads());
+    threads->setValue(selected);
+    require(meshflow::parallel_threads() == selected, "thread selection not applied");
+    QString emitted;
+    const auto capture = QObject::connect(workflow, &Workflow::surfaceRequested, &window,
+        [&](const QString& text) { emitted = text; });
     step(Workflow::Describe);
+    QObject::disconnect(capture);
+    require(!emitted.isEmpty() && meshflow::parse_recipe(emitted.toStdString()).threads == selected,
+            "surface recipe does not carry parallel thread count");
+    threads->setValue(1);
     {
       auto* diagnose = window.findChild<QAction*>("surfaceDiagnose");
       require(diagnose != nullptr && diagnose->isEnabled(),

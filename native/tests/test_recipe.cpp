@@ -89,6 +89,31 @@ const char* kMultiRegion = R"json({
   "export": [{"format": "solver", "path": "solver"}]
 })json";
 
+void test_parallel_threads() {
+  // 合法并行核心数：写入 Recipe.threads。
+  const meshflow::Recipe recipe = meshflow::parse_recipe(
+      R"json({"schema_version":"1.0","geometry":{"path":"box.step"},"parallel":{"threads":8}})json");
+  expect(recipe.threads == 8, "parallel: threads parsed");
+  const meshflow::Recipe inherited = meshflow::parse_recipe(
+      R"json({"schema_version":"1.0","geometry":{"path":"box.step"}})json");
+  expect(inherited.threads == 0, "parallel: threads defaults to inherit");
+  expect_throws([] { meshflow::parse_recipe(R"({"parallel":{"threads":4294967297},"geometry":{"path":"box.step"}})"); },
+      "parallel.threads", "parallel: reject before narrowing");
+  // 非整数、越界与未知字段必须拒绝。
+  expect_throws([] { meshflow::parse_recipe(
+      R"json({"schema_version":"1.0","geometry":{"path":"box.step"},"parallel":{"threads":0}})json"); },
+      "parallel.threads", "parallel: zero rejected");
+  expect_throws([] { meshflow::parse_recipe(
+      R"json({"schema_version":"1.0","geometry":{"path":"box.step"},"parallel":{"threads":1.5}})json"); },
+      "parallel.threads", "parallel: fractional rejected");
+  expect_throws([] { meshflow::parse_recipe(
+      R"json({"schema_version":"1.0","geometry":{"path":"box.step"},"parallel":{"threads":1025}})json"); },
+      "parallel.threads", "parallel: too large rejected");
+  expect_throws([] { meshflow::parse_recipe(
+      R"json({"schema_version":"1.0","geometry":{"path":"box.step"},"parallel":{"extra":2}})json"); },
+      "unknown parallel field", "parallel: unknown key rejected");
+}
+
 void test_single_region_defaults() {
   const meshflow::Recipe recipe = meshflow::parse_recipe(kSingleRegion);
   expect(recipe.units == "mm", "single: units parsed");
@@ -296,6 +321,7 @@ void test_load_recipe_missing_file() {
 }  // namespace
 
 int main() {
+  test_parallel_threads();
   test_single_region_defaults();
   expect(meshflow::parse_recipe(kSingleRegion).backend.volume=="auto","legacy recipe stays auto");
   auto independent=meshflow::parse_recipe(R"({"geometry":{"path":"box.step","format":"step"},"backend":{"surface":"gmsh","volume":"netgen","dual":"foam14"}})");

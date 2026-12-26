@@ -5,6 +5,7 @@
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
+#include <thread>
 #include <iostream>
 #include <stdexcept>
 #include <string>
@@ -247,6 +248,27 @@ int main(int argc, char** argv) {
       result = run(executable, {"match-size", mesh_path, qpath(contacts), qpath(matched), "16"});
       expect(result.code != 0 && contains(result.err, "must be new"),
              "match-size: refuses to overwrite output");
+    }
+    {
+      const auto result = run(executable, {"mesh", step, qpath(local("implicit_mm")), "2", "--threads", "2"});
+      expect(result.code == 0, "mesh: optional unit before threads");
+      for (const auto& value : {"0", "-1", "2xyz", "1025", "1.5"}) {
+        for (const auto& command : {"mesh", "run"}) {
+          const auto bad = run(executable, {command, command == std::string("mesh") ? step : recipe,
+                                qpath(local("invalid_threads")), "--threads", value});
+          expect(bad.code != 0 && contains(bad.err, "--threads"), "CLI: reject invalid thread count");
+        }
+      }
+      auto input = nlohmann::json::parse(std::ifstream(std::filesystem::path(recipe.toStdU16String())));
+      input["geometry"]["path"] = step.toStdString();
+      input["parallel"] = {{"threads", 1}};
+      const auto file = local("override.json"), dir = local("override");
+      std::ofstream(file) << input.dump();
+      const auto test = run(executable, {"run", qpath(file), qpath(dir), "--threads", "2"});
+      expect(test.code == 0, "run: explicit override");
+      const auto manifest = nlohmann::json::parse(std::ifstream(dir / "manifest.json"));
+      expect(manifest.at("stats").at("meshing").at("backend").at("threads") ==
+             (std::thread::hardware_concurrency() > 1 ? 2 : 1), "run: CLI takes precedence");
     }
     // 完整配方运行与导出。
     const auto case_directory = local("box_case");

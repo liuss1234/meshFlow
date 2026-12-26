@@ -1,6 +1,8 @@
 #include "backend.hpp"
 #include "meshflow/providers.hpp"
+#include "meshflow/parallel.hpp"
 #include <QCryptographicHash>
+#include <QProcessEnvironment>
 #include <QFile>
 #include <QFileInfo>
 #include <QProcess>
@@ -41,8 +43,16 @@ struct Job {
     }
     if (!QFileInfo(worker).isAbsolute() || !QFileInfo(worker).isFile())
       throw std::invalid_argument("missing backend worker");
+    // 将工具栏并行核心数传递给外部 provider，并通过环境变量控制 OpenMP/BLAS 线程。
+    const int threads = parallel_threads();
+    request["threads"] = threads;
     std::ofstream(root / "request.json") << request.dump();
     QProcess process;
+    QProcessEnvironment environment = QProcessEnvironment::systemEnvironment();
+    environment.insert("OMP_NUM_THREADS", QString::number(threads));
+    environment.insert("OPENBLAS_NUM_THREADS", QString::number(threads));
+    environment.insert("MKL_NUM_THREADS", QString::number(threads));
+    process.setProcessEnvironment(environment);
     process.setWorkingDirectory(work.path());
     process.setStandardOutputFile(work.filePath("stdout.log"));
     process.setStandardErrorFile(work.filePath("stderr.log"));
