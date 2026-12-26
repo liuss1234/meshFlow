@@ -1,4 +1,6 @@
 #include <QCheckBox>
+#include <QWheelEvent>
+#include "meshflow/checks.hpp"
 #include "GeometryHints.hpp"
 #include <QSettings>
 #include "Workflow.hpp"
@@ -27,6 +29,7 @@
 #include <QStyledItemDelegate>
 #include <QPushButton>
 #include <QScrollArea>
+#include <QScrollBar>
 #include <QSignalBlocker>
 #include <QSplitter>
 #include <QStackedWidget>
@@ -97,6 +100,15 @@ class LengthBox final : public QDoubleSpinBox {
     return s;
   }
 };
+// A collapsed backend picker must not turn page scrolling into a recipe edit.
+class EngineCombo final : public QComboBox {
+ protected:
+  void wheelEvent(QWheelEvent* event) override {
+    if (!view()->isVisible()) { event->ignore(); return; }
+    QComboBox::wheelEvent(event);
+  }
+};
+
 QDoubleSpinBox* lengthInput(const char* name) {
   auto* box = new LengthBox;
   box->setObjectName(name);
@@ -195,17 +207,41 @@ Workflow::Workflow(QWidget* parent) : QWidget(parent) {
   header->addWidget(title_, 1);
   header->addWidget(auto_);
   detail->addLayout(header);
-  auto* scroll = new QScrollArea;
-  scroll->setWidgetResizable(true);
-  scroll->setFrameShape(QFrame::NoFrame);
-  scroll->setMinimumHeight(100);
+  // The minimum height and scroll position of a long form must not leak to other steps.
   panels_ = new QStackedWidget;
-  scroll->setWidget(panels_);
-  detail->addWidget(scroll, 1);
+  panels_->setMinimumHeight(100);
+  connect(panels_, &QStackedWidget::currentChanged, this, [this](int step) {
+    if (step < 0) return;
+    auto* page = static_cast<QScrollArea*>(panels_->widget(step));
+    page->verticalScrollBar()->setValue(0);
+    page->horizontalScrollBar()->setValue(0);
+  });
+  // Stay above the scrolling form, including after auto-advance to Export.
+  quality_card_=new QWidget;
+  auto* summary=new QVBoxLayout(quality_card_);
+  summary->setContentsMargins(6,2,6,2); summary->setSpacing(3);
+  quality_=note({}); quality_->setObjectName("qualitySummary");
+  summary->addWidget(quality_);
+  generation_warnings_=note({}); generation_warnings_->setObjectName("generationWarnings");
+  generation_warnings_->setStyleSheet("color:#975400;"); generation_warnings_->hide();
+  summary->addWidget(generation_warnings_);
+  auto* links=new QHBoxLayout;
+  violations_=new QPushButton; violations_->setObjectName("locateViolations");
+  worst_=new QPushButton; worst_->setObjectName("locateWorstFaces");
+  worst_->setToolTip("按非正交角排序，仅为最差样本，不代表超限数量。");
+  links->addWidget(violations_); links->addWidget(worst_); summary->addLayout(links);
+  connect(violations_,&QPushButton::clicked,this,[this]{emit locateQualityRequested(false);});
+  connect(worst_,&QPushButton::clicked,this,[this]{emit locateQualityRequested(true);});
+  quality_card_->hide(); detail->addWidget(quality_card_);
+  detail->addWidget(panels_, 1);
   auto page = [&] {
+    auto* scroll = new QScrollArea;
+    scroll->setWidgetResizable(true);
+    scroll->setFrameShape(QFrame::NoFrame);
     auto* pane = new QWidget;
-    panels_->addWidget(pane);
     auto* form = new QFormLayout(pane);
+    scroll->setWidget(pane);
+    panels_->addWidget(scroll);
     form->setContentsMargins(7,6,7,6);
     form->setSpacing(7);
     form->setFieldGrowthPolicy(QFormLayout::AllNonFixedFieldsGrow);
@@ -257,9 +293,10 @@ Workflow::Workflow(QWidget* parent) : QWidget(parent) {
     connect(b,&QPushButton::clicked,this,[this,i]{selectDensity(i);});
   }
   form->addRow(density);
-  size_summary_=note({});size_summary_->setObjectName("activeSizeRange");
-  size_summary_->setStyleSheet("background:#f6fbff;border-left:3px solid #3187b6;padding:6px 5px;color:#153d60;font-weight:600;");
-  form->addRow(size_summary_);
+  local_maximum_ = lengthInput("localGlobalSize");
+  local_minimum_ = lengthInput("localMinSize");
+  form->addRow("全局尺寸", local_maximum_);
+  form->addRow("最小尺寸", local_minimum_);
   size_origin_=note({});size_origin_->setObjectName("sizeOrigin");form->addRow(size_origin_);
   toggle_faces_=new QPushButton;toggle_faces_->setObjectName("toggleFaceSizes");
   toggle_faces_->setCheckable(true);
@@ -268,7 +305,9 @@ Workflow::Workflow(QWidget* parent) : QWidget(parent) {
   face_tools_=new QWidget;
   auto* tools=new QVBoxLayout(face_tools_);tools->setContentsMargins(0,0,0,0); tools->setSpacing(4);
   sizing_=faceTable("localSizes","目标尺寸");
-  tools->addWidget(note("点选模型或下表中的面。留空跟随全局尺寸。"));
+  sizing_->setSelectionMode(QAbstractItemView::ExtendedSelection);
+  selection_note_ = note({}); selection_note_->setObjectName("localSelectionCount");
+  tools->addWidget(selection_note_);
   auto* faceActions=new QHBoxLayout;
   apply_face_=new QPushButton("选面后使用推荐值");apply_face_->setObjectName("applyFaceHint");
   clear_face_=new QPushButton("跟随全局");clear_face_->setObjectName("clearFaceSize");
@@ -279,21 +318,21 @@ Workflow::Workflow(QWidget* parent) : QWidget(parent) {
   remember_->setToolTip("面网格闭合后记录全局、最小和手填的局部尺寸。只用于同一几何、实体和单位。取消后下次成功生成会清除该记录。");
   form->addRow(remember_);
   connect(toggle_faces_,&QPushButton::toggled,this,[this](bool yes){face_tools_->setVisible(yes);updateSizeSummary();});
-  connect(sizing_,&QTableWidget::currentCellChanged,this,[this]{updateFaceHint();});
+  connect(sizing_, &QTableWidget::itemSelectionChanged, this, [this]{
+    updateFaceHint();
+    if (currentStep()==Local && next_==Local) emit localFacesSelected(selectedSizeRows());
+  });
   connect(sizing_,&QTableWidget::itemChanged,this,[this](QTableWidgetItem* cell){
     if(cell->column()==1){reused_=false;updateSizeSummary();}
   });
-  connect(clear_face_,&QPushButton::clicked,this,[this]{
-    if(sizing_->currentRow()>=0)sizing_->item(sizing_->currentRow(),1)->setText({});
-  });
-  connect(apply_face_,&QPushButton::clicked,this,[this]{
-    const int row=sizing_->currentRow();
-    if(row>=0 && apply_face_->isEnabled())sizing_->item(row,1)->setText(apply_face_->property("value").toString());
-  });
+  connect(clear_face_, &QPushButton::clicked, this, [this]{ setSelectedSizes(true); });
+  connect(apply_face_, &QPushButton::clicked, this, [this]{ setSelectedSizes(false); });
   form = page();
   range_note_=note({});range_note_->setObjectName("recommendedRange");form->addRow(range_note_);
   maximum_ = lengthInput("globalSize");
   minimum_ = lengthInput("minSize");
+  connect(local_maximum_, &QDoubleSpinBox::valueChanged, maximum_, &QDoubleSpinBox::setValue);
+  connect(local_minimum_, &QDoubleSpinBox::valueChanged, minimum_, &QDoubleSpinBox::setValue);
   form->addRow("全局尺寸", maximum_);
   form->addRow("最小尺寸", minimum_);
   auto* resetRange=new QPushButton("恢复标准尺寸");resetRange->setObjectName("resetSizeRange");
@@ -310,7 +349,7 @@ Workflow::Workflow(QWidget* parent) : QWidget(parent) {
   size_growth_->setRange(1.01,2.00); size_growth_->setSingleStep(.01);
   size_growth_->setDecimals(2); size_growth_->setValue(1.10); size_growth_->setEnabled(false);
   connect(grade_size_, &QCheckBox::toggled, size_growth_, &QDoubleSpinBox::setEnabled);
-  engine_ = new QComboBox;
+  engine_ = new EngineCombo;
   engine_->setObjectName("meshBackend");
   for(const auto& route:meshflow::providers::routes()){
     QJsonObject request{{"surface",QString::fromStdString(route.surface)},
@@ -341,11 +380,9 @@ Workflow::Workflow(QWidget* parent) : QWidget(parent) {
   boundaries_ = faceTable("boundaryTypes", "边界类型");
   boundaries_->setItemDelegateForColumn(1, new BoundaryTypeDelegate(boundaries_));
   form->addRow(boundaries_);
-  for (auto* table : {sizing_, boundaries_}) {
-    connect(table, &QTableWidget::currentCellChanged, this, [this](int row, int, int, int) {
-      if (row >= 0) emit faceSelected(row);
-    });
-  }
+  connect(boundaries_, &QTableWidget::currentCellChanged, this, [this](int row, int, int, int) {
+    if (row >= 0) emit faceSelected(row);
+  });
   form = page();
   region_ = note({});
   form->addRow("区域名称", note("region0"));
@@ -480,22 +517,26 @@ Workflow::Workflow(QWidget* parent) : QWidget(parent) {
   });
   form = page();
   mesh_summary_ = note({});
-  quality_ = note({});
   form->addRow(mesh_summary_);
-  form->addRow(quality_);
   form = page();
-  format_ = new QComboBox;
+  format_ = new QComboBox; format_->setObjectName("exportFormat");
   format_->addItems({"CGNS  /  QFlux 分区边界", "VTK  /  Unstructured Grid"});
   form->addRow("文件格式", format_);
-  form->addRow(note("导出当前显示的体网格，坐标单位为 m。"));
+  form->addRow(note("CGNS 供求解器使用，VTK 用于后处理，坐标单位 m。再次查看请用「重开原生网格」选择 polyMesh 或多区目录。"));
   notice_ = note({});
   notice_->setObjectName("taskNotice");
   detail->addWidget(notice_);
-  auto* guide = new QLabel("提示：点击下方按钮逐步执行；也可点击右上角「一键完成」自动完成剩余步骤，并在导出前暂停。");
-  guide->setObjectName("workflowGuide");
-  guide->setWordWrap(true);
-  guide->setStyleSheet("color:#5d6f7c;");
-  detail->addWidget(guide);
+  fix_engine_=new QPushButton("返回修改内核（保留参数）");
+  fix_engine_->setObjectName("editLayerBackend");
+  detail->addWidget(fix_engine_); fix_engine_->hide();
+  connect(fix_engine_, &QPushButton::clicked, this, [this]{
+    goTo(Surface); revert(); revealField(engine_);
+  });
+  guide_ = new QLabel("提示：点击下方按钮逐步执行；也可点击右上角「一键完成」自动完成剩余步骤，并在导出前暂停。");
+  guide_->setObjectName("workflowGuide");
+  guide_->setWordWrap(true);
+  guide_->setStyleSheet("color:#5d6f7c;");
+  detail->addWidget(guide_);
   auto* buttons = new QHBoxLayout;
   back_ = new QPushButton("上一步");back_->setObjectName("previousStep");
   edit_ = new QPushButton("回退并编辑");
@@ -504,8 +545,9 @@ Workflow::Workflow(QWidget* parent) : QWidget(parent) {
   primary_->setObjectName("runTask");
   buttons->addWidget(back_); buttons->addWidget(edit_); buttons->addStretch();
   buttons->addWidget(primary_);
-  quick_=new QPushButton("生成面网格");quick_->setObjectName("quickSurface");
-  quick_->setStyleSheet("QPushButton{background:#175b91;color:white;font-weight:600;border:1px solid #124d7d;padding:5px 10px;}QPushButton:hover{background:#2671ae;}QPushButton:disabled{background:#e5eaf0;color:#798b9a;border:1px solid #c0ccd7;}");
+  quick_=new QPushButton("快速生成");quick_->setObjectName("quickSurface");
+  quick_->setToolTip("跳过第 03 步的确认，直接按当前尺寸和内核生成面网格。");
+  quick_->setStyleSheet("QPushButton{padding:5px 6px;background:#fafbfd;color:#1b496a;border:1px solid #aab9c7;} QPushButton:disabled{color:#788b9a;}");
   buttons->addWidget(quick_);
   connect(auto_,&QPushButton::clicked,this,[this]{
     if(standalone_)return;
@@ -615,43 +657,77 @@ void Workflow::refresh() {
   for (int i=0; i<Count; ++i) panels_->widget(i)->setSizePolicy(QSizePolicy::Ignored,
       i==step ? QSizePolicy::Preferred : QSizePolicy::Ignored);
   panels_->setCurrentIndex(step);
+  fix_engine_->hide();
+  quality_card_->setVisible(step>=Quality && next_>=Quality && !quality_->text().isEmpty());
   title_->setText(QString("  %1   %2").arg(step + 1, 2, 10, QChar('0')).arg(names[step]));
   const bool available = step == next_ || step == Import || (step >= Quality && step < next_);
-  panels_->setEnabled(available);
+  const bool reviewLayers = step == Layers && step < next_ && !standalone_;
+  panels_->setEnabled(available || reviewLayers);
+  if (step == Layers) {
+    // Leave both scroll areas live. Lock the editors and item flags, not the
+    // QListWidget or its viewport. Flag changes must not trigger a layer preview.
+    for (auto* field : std::array<QWidget*,8>{layers_, grow_, layer_count_, height_mode_,
+                                              height_, ratio_, more_layers_, layer_details_})
+      field->setEnabled(!reviewLayers);
+    const QSignalBlocker guard(walls_);
+    for (int i=0; i<walls_->count(); ++i) {
+      auto* item = walls_->item(i);
+      auto flags = item->flags();
+      flags.setFlag(Qt::ItemIsEnabled, !reviewLayers);
+      flags.setFlag(Qt::ItemIsUserCheckable, !reviewLayers);
+      if (flags != item->flags()) item->setFlags(flags);
+    }
+  }
   if (step == Import && !input_.isEmpty() && path_->text() != input_) path_->setText(input_);
   edit_->setVisible(!standalone_ && step > Import && step < Quality && step < next_);
   back_->setEnabled(step > (standalone_ ? Quality : Import));
   primary_->setEnabled(available || (step < next_ && !standalone_));
   primary_->setText(!available && step < next_ ? "继续" : step == Layers && !layers_->currentIndex() ? "跳过边界层" :
-                    step == Local ? "下一步：尺寸与内核" : step == Describe ? "确认几何" : names[step]);
+                    step == Local ? "下一步：生成面网格" : step == Describe ? "确认几何" : names[step]);
   primary_->setToolTip(step == Import ? "导入 CAD 几何并进入尺寸设置" :
-                       step == Local ? "确认全局/最小尺寸与网格内核，进入面网格步骤" :
+                       step == Local ? "进入第 03 步，可确认内核后再生成面网格" :
                        step == Describe ? "确认几何为单个封闭流体域" :
                        step == Layers && !layers_->currentIndex() ? "不添加边界层，直接进入体网格" :
                        QString());
   const bool fast=step==Local && next_==Local && !standalone_;
   quick_->setVisible(fast);
-  primary_->setStyleSheet(fast?"QPushButton#runTask {background:#fafbfd;color:#1b496a;border:1px solid #aab9c7;font-weight:400;padding:5px 8px;}":"");
+  primary_->setStyleSheet(fast?"QPushButton#runTask {padding:5px 6px;}":"");
   if(fast)updateSizeSummary();
   if(auto_){
     const bool canAuto=!standalone_ && next_<Export;
     auto_->setVisible(canAuto);
-    auto_->setEnabled(canAuto);
+    auto_->setEnabled(canAuto && !reviewLayers);
     auto_->setText(auto_run_?"自动进行中…":"一键完成");
   }
   QString reason;
   if (!available && standalone_ && step < Quality) reason = "已载入外部网格。要重新划分，请从导入几何开始。";
   else if (step > next_) reason = "请先完成：" + names.at(next_);
+  else if (reviewLayers) reason = "只读查看。回退编辑后需重做后续步骤。";
   else if (!available) reason = "回退后，下游任务需重新执行。";
   else if (step == Describe && !closed_) reason = "检测到开放边或非流形边，无法作为水密流体域。";
   else if (step == Describe && solids_ != 1) reason = "此流程需要单个封闭实体。多区域请使用运行配方。";
   else if (step == Quality && !passed_ && !quality_->text().isEmpty()) reason = "未通过硬阈值，请检查质量报告。";
   notice_->setText(reason);
   notice_->setVisible(!reason.isEmpty());
+  guide_->setVisible(step < Quality && reason.isEmpty());
+}
+
+// A validation notice can shrink the viewport. Reveal the field after Qt lays it out,
+// not on ordinary edits or each refresh of the same step. These fields live with the form.
+void Workflow::revealField(QWidget* field) {
+  auto* page = static_cast<QScrollArea*>(panels_->currentWidget());
+  if (!page->isAncestorOf(field)) return;
+  field->setFocus();
+  QTimer::singleShot(0, field, [this, page, field] {
+    if (panels_->currentWidget() == page && field->isVisible())
+      page->ensureWidgetVisible(field, 4, std::max(8,(page->viewport()->height()-field->height())/2));
+  });
 }
 
 void Workflow::fail(const QString& message) {
   auto_run_=false;
+  // Give the actionable notice the guide's space instead of stacking both over a short form.
+  guide_->hide();
   notice_->setText(message.left(180));
   notice_->setToolTip(message);
   notice_->show();
@@ -677,17 +753,55 @@ void Workflow::selectDensity(int mode){
   updateSizeSummary();
 }
 
+std::vector<int> Workflow::selectedSizeRows() const {
+  std::vector<int> rows;
+  // Current index is only the keyboard cursor. It can survive deselection.
+  for (const auto& index : sizing_->selectionModel()->selectedRows(0)) {
+    const int row=index.row();
+    if (row>=0 && row<int(layer_model_.faces.size()) && sizing_->item(row,1)) rows.push_back(row);
+  }
+  return rows;
+}
+
+void Workflow::setSelectedSizes(bool followGlobal) {
+  if (currentStep()!=Local || next_!=Local) return;
+  const auto rows=selectedSizeRows();
+  if (rows.empty()) return;
+  QStringList values;
+  for (int row : rows) {
+    const double h=followGlobal ? 0. : size_hint::faceSize(layer_model_.faces[row],{maximum_->value(),minimum_->value()});
+    if (!followGlobal && !(h>0)) return; // no partial batch writes
+    values << (followGlobal ? QString{} : QString::number(h,'g',15));
+  }
+  const QSignalBlocker guard(sizing_);
+  for (int row : rows) sizing_->item(row,1)->setText(values.takeFirst());
+  reused_=false;
+  updateSizeSummary();
+}
+
 void Workflow::updateFaceHint(){
-  const int row=sizing_->currentRow();
-  const bool selected=row>=0 && row<int(layer_model_.faces.size()) && sizing_->item(row,1);
-  const auto value=selected ? size_hint::faceSize(layer_model_.faces[row],{maximum_->value(),minimum_->value()}) : 0.;
-  apply_face_->setProperty("value",QString::number(value,'g',15));
-  apply_face_->setEnabled(selected && value>0);
-  apply_face_->setText(selected && value>0 ? QString("应用推荐  %1 %2").arg(sizeNumber(value),model_units_) : QString("选面后使用推荐值"));
-  clear_face_->setEnabled(selected && !sizing_->item(row,1)->text().isEmpty());
+  const auto rows=selectedSizeRows();
+  selection_note_->setText(rows.empty() ? "已选 0 面 · 点选模型或表格，Ctrl / Shift 多选" :
+      rows.size()==1 ? "已选 1 面 · " + sizing_->item(rows.front(),0)->text() : QString("已选 %1 面 · 逐面计算推荐尺寸").arg(rows.size()));
+  bool available=!rows.empty(), configured=false;
+  double h=0.;
+  for (int row : rows) {
+    h=size_hint::faceSize(layer_model_.faces[row],{maximum_->value(),minimum_->value()});
+    available &= h>0;
+    configured |= !sizing_->item(row,1)->text().trimmed().isEmpty();
+  }
+  apply_face_->setEnabled(available);
+  apply_face_->setText(!available ? QString("选面后使用推荐值") : rows.size()>1 ? QString("逐面应用推荐") :
+      QString("应用推荐  %1 %2").arg(sizeNumber(h),model_units_));
+  clear_face_->setEnabled(configured);
 }
 
 void Workflow::updateSizeSummary(){
+  const QSignalBlocker syncMax(local_maximum_), syncMin(local_minimum_);
+  local_maximum_->setValue(maximum_->value());
+  local_minimum_->setValue(minimum_->value());
+  local_maximum_->setSingleStep(maximum_->singleStep());
+  local_minimum_->setSingleStep(minimum_->singleStep());
   int count=0; bool conflict=false;
   for(int row=0;row<sizing_->rowCount();++row){
     const auto* item=sizing_->item(row,1); if(!item || item->text().trimmed().isEmpty())continue;
@@ -697,14 +811,13 @@ void Workflow::updateSizeSummary(){
   for(int i=0;i<3;++i){presets_[i]->setChecked(density_==i);presets_[i]->setEnabled(plan_.valid());}
   toggle_faces_->setText((toggle_faces_->isChecked()?QString("−  "):QString("+  "))+
      (count?QString("局部加密  ·  已设 %1 个面").arg(count):QString("局部加密  ·  可选")));
-  size_summary_->setText(QString("全局 %1 %3     最小 %2 %3").arg(sizeNumber(maximum_->value()),sizeNumber(minimum_->value()),model_units_));
   QString why=reused_?QString("已沿用上次尺寸。选择密度可重新推荐。"):
     density_<0?QString("使用手动尺寸。选择密度可重新推荐。"):
     !plan_.volumeBased?QString("按外形估算。请核对流体域及尺寸。"):
     plan_.limited?QString("薄向尺寸受预算限制，请对薄区局部加密。"):
     QString("按当前实体推荐。可直接生成，或点选面加密。");
-  if(engine_->currentIndex()>0 || grade_size_->isChecked())why="已修改内核或增长率，详见高级设置。";
-  if(!plan_.valid())why="超出自动推荐范围，请在高级设置中输入尺寸。";
+  if(engine_->currentIndex()>0 || grade_size_->isChecked())why="已修改内核或增长率，详见第 03 步。";
+  if(!plan_.valid())why="超出自动推荐范围，请手动输入尺寸。";
   if(conflict)why="局部尺寸与当前范围不符，请展开检查或调整全局尺寸。";
   size_origin_->setText(why);
   size_origin_->setStyleSheet(conflict || plan_.limited || !plan_.valid()?"color:#9c5008;":"color:#415f72;");
@@ -763,6 +876,7 @@ bool Workflow::storeSizing(){
 }
 
 void Workflow::imported(const meshflow::GeometryModel& model,const QString& sourceHash) {
+  clearResults();
   engine_->setCurrentIndex(0);
   auto_run_=auto_run_ && !standalone_;
   standalone_ = false;
@@ -774,7 +888,7 @@ void Workflow::imported(const meshflow::GeometryModel& model,const QString& sour
   units_->setCurrentText(QString::fromStdString(model.unit_name).toLower());
   output_->setText(QFileInfo(input_).absolutePath());
   solids_ = static_cast<int>(model.solids.size());
-  for(auto* field:{maximum_,minimum_})field->setSuffix(" "+model_units_);
+  for(auto* field:{maximum_,minimum_,local_maximum_,local_minimum_})field->setSuffix(" "+model_units_);
   grade_size_->setChecked(false); size_growth_->setValue(1.10);
   walls_->clear(); layers_->setCurrentIndex(0); grow_->setCurrentIndex(0);
   layer_surface_={}; layer_model_=model; layer_model_.shape.reset();
@@ -829,7 +943,7 @@ void Workflow::imported(const meshflow::GeometryModel& model,const QString& sour
   height_->setValue(0);
   region_->setText(solids_ == 1 ? QString("CAD 体积：%1 %2³").arg(model.solids.front().volume,0,'g',8).arg(units()) : QString());
   closed_ = false;
-  description_->clear(); quality_->clear(); mesh_summary_->clear();
+  description_->clear(); mesh_summary_->clear();
   advance(Local);
   scheduleAuto();
 }
@@ -861,17 +975,44 @@ void Workflow::loadedMesh(bool guided, long long cells, long long faces, long lo
   }
   mesh_summary_->setText(QString("%1 个体单元  ·  %2 个面\n多面体：%3  (%4%)").arg(cells).arg(faces).arg(polyhedra).arg(100.0*polyhedra/cells,0,'f',1));
   if (prisms) mesh_summary_->setText(mesh_summary_->text()+QString("   ·   棱柱：%1").arg(prisms));
-  passed_ = false; quality_->clear();
+  clearResults();
   advance(Quality);
   scheduleAuto();
 }
 
-void Workflow::checked(bool pass, double non_ortho, double skew, long long negative, bool warning) {
-  passed_ = pass;
-  quality_->setText(QString("%1\n最大非正交角：%2°\n最大偏斜度：%3\n负体积单元：%4")
-                        .arg(!pass ? "存在失败项" : warning ? "硬阈值通过，另有警告" : "硬阈值通过").arg(non_ortho,0,'f',2)
-                        .arg(skew,0,'g',5).arg(negative));
-  advance(pass ? Export : Quality);
+void Workflow::clearResults() {
+  passed_=false; quality_->clear(); quality_card_->hide();
+  setGenerationWarnings({});
+}
+
+void Workflow::setGenerationWarnings(const QStringList& warnings) {
+  generation_warnings_->setVisible(!warnings.isEmpty());
+  generation_warnings_->setText(warnings.isEmpty() ? QString{} : QString("另有 %1 条生成警告 · 详见日志").arg(warnings.size()));
+  generation_warnings_->setToolTip(warnings.join('\n'));
+}
+
+void Workflow::checked(const meshflow::CheckReport& report) {
+  passed_=report.pass;
+  int errors=0, warnings=0;
+  bool sample=false;
+  for (const auto& v : report.violations) {
+    if (v.severity=="warning") ++warnings; else ++errors;
+    sample |= !v.sample.empty();
+  }
+  const auto& m=report.metrics;
+  quality_->setText(QString("%1 · 错误 %2 项 / 警告 %3 项\n最大非正交 %4°   最大偏斜 %5\n最小权重 %6   负体积 %7")
+      .arg(passed_ ? "硬阈值通过" : "质检未通过").arg(errors).arg(warnings)
+      .arg(m.max_non_orthogonality,0,'f',2).arg(m.max_skewness,0,'g',5)
+      .arg(m.min_face_weight,0,'g',5).arg(m.negative_volumes));
+  quality_->setStyleSheet(!passed_ ? "color:#a32121;" : warnings ? "color:#8c5000;" : "color:#116348;");
+  violations_->setText(sample ? "定位超限" : errors+warnings ? "无定位样本" : "无超限");
+  violations_->setEnabled(sample);
+  violations_->setToolTip("定位首个带样本的超限项（错误优先）；其他项目可在质量报告中双击查看。");
+  const auto it=report.worst.find("non_orthogonality");
+  const int count=it==report.worst.end() ? 0 : int(it->second.size());
+  worst_->setEnabled(count>0);
+  worst_->setText(count ? QString("查看最差 %1 面").arg(count) : QString("无角度样本"));
+  advance(passed_ ? Export : Quality);
   scheduleAuto();
 }
 
@@ -903,7 +1044,7 @@ void Workflow::autoContinue() {
     if (step == Layers && layers_->currentIndex() && !(height_->value() > 0)) {
       auto_run_ = false;
       fail("自动完成已暂停：请填写边界层首层高度或总厚度，再点击“生成体网格”继续。");
-      height_->setFocus();
+      revealField(height_);
       return;
     }
     const int before_step = currentStep();
@@ -927,14 +1068,35 @@ void Workflow::autoContinue() {
   refresh();
 }
 
-void Workflow::exported(const QString& path) {
-  if (next_ < Export) return;
+void Workflow::exported() {
+  if (next_ < Export) return; // Toolbar export must not imply quality approval.
   advance(Count);
-  notice_->setText("已导出：" + QFileInfo(path).fileName());
-  notice_->setToolTip(path); notice_->show();
+}
+
+void Workflow::pickedGroups(const std::vector<int>& groups) {
+  if (currentStep()!=Local && !groups.empty()) {
+    if (groups.size()==1) picked(groups.front());
+    return;
+  }
+  const QSignalBlocker guard(sizing_);
+  QItemSelection selected;
+  for (int row : groups) {
+    if (row<0 || row>=sizing_->rowCount()) continue;
+    selected.select(sizing_->model()->index(row,0),sizing_->model()->index(row,1));
+  }
+  auto* model=sizing_->selectionModel();
+  model->select(selected,QItemSelectionModel::ClearAndSelect);
+  const auto first=selected.empty() ? QModelIndex{} : QModelIndex(selected.first().topLeft());
+  model->setCurrentIndex(first,QItemSelectionModel::NoUpdate);
+  if (first.isValid()) {
+    if (next_==Local) toggle_faces_->setChecked(true);
+    sizing_->scrollTo(first);
+  }
+  updateFaceHint();
 }
 
 void Workflow::picked(int group) {
+  if (currentStep()==Local) { pickedGroups({group}); return; }
   if (currentStep()==Layers && layers_->currentIndex() && grow_->currentIndex()) {
     const QSignalBlocker guard(walls_);
     walls_->clearSelection();
@@ -943,12 +1105,10 @@ void Workflow::picked(int group) {
       walls_->setCurrentRow(i); walls_->scrollToItem(walls_->item(i)); break;
     }
   }
-  auto* table = currentStep() == Local ? sizing_ : currentStep() == Boundaries ? boundaries_ : nullptr;
+  auto* table = currentStep() == Boundaries ? boundaries_ : nullptr;
   if (table && group >= 0 && group < table->rowCount()) {
     const QSignalBlocker guard(table);
-    if(table==sizing_ && next_==Local)toggle_faces_->setChecked(true);
     table->selectRow(group);
-    if(table==sizing_)updateFaceHint();
     table->scrollToItem(table->item(group,0));
   }
 }
@@ -957,7 +1117,7 @@ void Workflow::revert() {
   auto_run_=false;
   const int step = currentStep();
   if (standalone_ || step <= Import || step >= next_ || step >= Quality) return;
-  quality_->clear(); mesh_summary_->clear();
+  clearResults(); mesh_summary_->clear();
   if (step <= Surface) { description_->clear(); closed_ = false; }
   advance(step);
   emit revertRequested(step > Surface);
@@ -1040,6 +1200,7 @@ QString Workflow::recipeText() const {
 }
 
 void Workflow::execute() {
+  fix_engine_->hide();
   const int step = currentStep();
   if (step == Import) { emit importRequested(path_->text().trimmed()); return; }
   if (step < next_ && step < Quality) { goTo(std::min<int>(next_,Export)); return; }
@@ -1060,7 +1221,7 @@ void Workflow::execute() {
   }
   if (step == Surface) {
     if (!plan_.valid() && density_>=0) { fail("模型超出推荐范围，请手动确认全局尺寸。"); return; }
-    if (minimum_->value() > maximum_->value()) { fail("最小尺寸不能大于最大尺寸。"); return; }
+    if (minimum_->value() > maximum_->value()) { fail("最小尺寸不能大于最大尺寸。"); revealField(minimum_); return; }
     if(!engine_->currentData(Qt::UserRole+2).toString().isEmpty()){fail(engine_->currentData(Qt::UserRole+2).toString());return;}
     emit surfaceRequested(recipeText());
   } else if (step == Describe && (!closed_ || solids_ != 1)) {
@@ -1073,17 +1234,17 @@ void Workflow::execute() {
       fail("所选内核是 Gmsh 5 DualMesh 实验边界层；请添加边界层，或回到表面网格选择无层内核。"); return;
     }
     if (layers_->currentIndex() && !engine_->currentData(Qt::UserRole+1).toBool()) {
-      fail("所选内核不接收棱柱层。请回到生成表面网格，选择自动或独立 Netgen 冻结三角面。"); return;
+      fail("所选内核不接收棱柱层。请返回第 03 步选择支持铺层的内核。"); fix_engine_->show(); return;
     }
     if (layers_->currentIndex() && grade_size_->isChecked()) {
       fail("该区需要铺层时，请回到生成表面网格，取消「限制尺寸增长率」后重新划分。"); return;
     }
     if (layers_->currentIndex() && layerFaces().empty()) {
-      fail("请勾选至少一个壁面，或回退至更新边界设置壁面。"); return;
+      fail("请勾选至少一个壁面，或回退至更新边界设置壁面。"); revealField(walls_); return;
     }
     if (layers_->currentIndex() && !(height_->value()>0)) {
       fail("请按工况输入首层高度或总厚度。网格密度不会自动设置边界层厚度。");
-      height_->setFocus(); return;
+      revealField(height_); return;
     }
     if (dual_layers && (collision_->currentIndex()!=0 || terminate_->isChecked() || honeycomb_->isChecked())) {
       fail("Gmsh 5 实验边界层仅支持严格相撞策略，不能使用压缩/阶梯或蜂窝选项。"); return;
@@ -1112,6 +1273,14 @@ void Workflow::execute() {
       for (int id:layerFaces()) if (const auto* f=layer_model_.face_by_id(id)) names.insert(f->name);
       try {
         const auto p=meshflow::preview_layers(layer_model_,names,cfg,&layer_surface_);
+        // Match the dedicated-path restriction in generate_mesh. Freeform can use external fill.
+        const auto volume=engine_->currentData().toMap().value("volume").toString();
+        if (!p.freeform && volume!="auto" && !volume.isEmpty()) {
+          fail(QString("此扫掠或平面边界层不支持 %1 体内核。请返回第 03 步手动选择自动内核，再生成面网格。尺寸、选壁和层参数将保留。").arg(engine_->currentText()));
+          notice_->setToolTip(notice_->text()+"\ndedicated swept/planar layer path: external volume engine unsupported");
+          fix_engine_->show();
+          return;
+        }
         const auto unit=layer_model_.length_unit;
         QString text=QString("棱柱边界层  ·  %1 层  ·  首层 %2 %3\n单侧总厚 %4 %3  ·  增长率 %5")
             .arg(cfg.layers).arg(p.heights_m.front()/unit,0,'g',6).arg(model_units_)
@@ -1155,7 +1324,7 @@ void Workflow::execute() {
     if (layers_->currentIndex() && honeycomb_->isChecked() && fill_->currentIndex()!=1) {
       fail("已选蜂窝核心，请使用多面体填充，或回到边界层取消蜂窝选项。");return;
     }
-    if (output_->text().trimmed().isEmpty()) { fail("请选择输出父目录。"); return; }
+    if (output_->text().trimmed().isEmpty()) { fail("请选择输出父目录。"); revealField(output_); return; }
     emit volumeRequested(recipeText(), output_->text().trimmed());
   } else if (step == Quality) {
     emit qualityRequested();

@@ -26,8 +26,8 @@
 
 namespace {
 
-void usage() {
-  std::cout << "meshflow native\n"
+void usage(std::ostream& out = std::cerr) {
+  out << "meshflow native\n"
                "  meshflow providers\n"
                "  meshflow inspect <polyMesh 目录 | STEP/BREP 文件>\n"
                "  meshflow check   <polyMesh 目录>\n"
@@ -72,9 +72,13 @@ int command_inspect_geometry(const std::filesystem::path& path) {
 }
 
 int command_inspect(const std::filesystem::path& path) {
-  if (is_geometry_file(path)) {
+  if (!std::filesystem::exists(path))
+    throw std::invalid_argument("input does not exist: " + meshflow::utf8(path));
+  if (std::filesystem::is_regular_file(path) && is_geometry_file(path)) {
     return command_inspect_geometry(path);
   }
+  if (!std::filesystem::is_directory(path))
+    throw std::invalid_argument("expected a STEP/BREP file or polyMesh directory: " + meshflow::utf8(path));
   const meshflow::PolyMesh mesh = meshflow::read_polymesh(path);
   std::cout << "points " << mesh.points.size() << '\n';
   std::cout << "faces " << mesh.faces.size() << '\n';
@@ -262,6 +266,15 @@ int main(int argc, char** args) try {
 #endif
   std::vector<std::string> argv;
   for (int i=0;i<argc;++i) argv.push_back(meshflow::utf8(std::filesystem::path(args[i])));
+  if (argc == 2 && (argv[1] == "--help" || argv[1] == "-h")) {
+    usage(std::cout);
+    return EXIT_SUCCESS;
+  }
+  if (argc > 1 && argv[1].starts_with('-')) {
+    std::cerr << "unknown option: " << argv[1] << '\n';
+    usage();
+    return EXIT_FAILURE;
+  }
   if(argc==2 && argv[1]=="providers"){std::cout<<meshflow::providers::describe()<<"\n";return 0;}
   if (argc < 3) {
     usage();
@@ -270,6 +283,7 @@ int main(int argc, char** args) try {
   const std::string command = argv[1];
   const std::filesystem::path path(args[2]);
   if (command == "inspect") {
+    if (argc != 3) throw std::invalid_argument("unexpected inspect argument: " + argv[3]);
     return command_inspect(path);
   }
   if (command == "check") {
@@ -402,7 +416,8 @@ int main(int argc, char** args) try {
       return EXIT_FAILURE;
     }
   }
-  usage();
+  std::cerr << "unknown command or arguments: " << command << '\n';
+  usage(std::cout); // retain the legacy command-usage stream for scripts
   return EXIT_FAILURE;
 }
 catch (const Standard_Failure& e) { std::cerr << "CAD error: " << e.GetMessageString() << '\n'; return EXIT_FAILURE; }

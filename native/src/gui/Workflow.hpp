@@ -7,6 +7,7 @@
 #include "meshflow/geometry.hpp"
 #include "meshflow/size_hint.hpp"
 
+namespace meshflow { struct CheckReport; }
 class QComboBox;
 class QCheckBox;
 class QDoubleSpinBox;
@@ -29,8 +30,10 @@ class Workflow : public QWidget {
   void imported(const meshflow::GeometryModel& model, const QString& sourceHash = {});
   void surfaced(const meshflow::TessellatedGeometry& surface);
   void loadedMesh(bool guided, long long cells, long long faces, long long polyhedra, long long prisms);
-  void checked(bool pass, double non_ortho, double skew, long long negative, bool warning);
-  void exported(const QString& path);
+  void checked(const meshflow::CheckReport& report);
+  void setGenerationWarnings(const QStringList& warnings);
+  void exported();
+  void pickedGroups(const std::vector<int>& groups);
   void picked(int group);
   void renameFace(int face_id, const QString& name);
   // 批量重命名 CAD 面：一次建立索引后同步更新模型、尺寸表与边界表。
@@ -51,6 +54,8 @@ class Workflow : public QWidget {
   void exportRequested(bool vtk);
   void revertRequested(bool showSurface);
   void faceSelected(int group);
+  void localFacesSelected(const std::vector<int>& groups);
+  void locateQualityRequested(bool worst);
   void previewWalls(const std::vector<int>& groups);
 
  private:
@@ -68,6 +73,10 @@ class Workflow : public QWidget {
   void selectDensity(int mode);
   void updateSizeSummary();
   void updateFaceHint();
+  std::vector<int> selectedSizeRows() const;
+  void setSelectedSizes(bool followGlobal);
+  void clearResults();
+  void revealField(QWidget* field);
   void initSizing(const meshflow::GeometryModel& model, const QString& sourceHash);
   bool storeSizing();
   meshflow::size_hint::Plan plan_;
@@ -75,10 +84,14 @@ class Workflow : public QWidget {
   int density_ = 1;
   bool reused_ = false;
   std::array<QPushButton*,3> presets_{};
-  QLabel *dimensions_{}, *size_summary_{}, *size_origin_{}, *range_note_{};
+  QLabel *dimensions_{}, *size_origin_{}, *range_note_{};
   QPushButton *quick_{}, *toggle_faces_{}, *apply_face_{}, *clear_face_{};
   QCheckBox *remember_{};
   QWidget* face_tools_{};
+  QLabel *selection_note_{}, *generation_warnings_{};
+  QWidget *quality_card_{};
+  QPushButton *violations_{}, *worst_{}, *fix_engine_{};
+  QDoubleSpinBox *local_maximum_{}, *local_minimum_{};
   void refreshWalls();
   int boundaryType(int row) const;
   std::vector<int> layerFaces() const;
@@ -97,7 +110,7 @@ class Workflow : public QWidget {
   QList<int> previous_split_;
   std::array<QTreeWidgetItem*, Count> items_{};
   QStackedWidget* panels_{};
-  QLabel *title_{}, *notice_{}, *description_{}, *region_{}, *quality_{}, *mesh_summary_{};
+  QLabel *title_{}, *notice_{}, *guide_{}, *description_{}, *region_{}, *quality_{}, *mesh_summary_{};
   QPushButton *primary_{}, *edit_{}, *back_{}, *auto_{};
   QLineEdit *path_{}, *output_{};
   QComboBox *units_{}, *fill_{}, *engine_{}, *format_{};

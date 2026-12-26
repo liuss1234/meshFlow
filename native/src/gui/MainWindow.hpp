@@ -7,6 +7,7 @@
 
 #include <filesystem>
 #include <optional>
+#include <set>
 #include <functional>
 #include <thread>
 #include <vector>
@@ -81,6 +82,9 @@ class MainWindow : public QMainWindow {
   void generateSurface(const QString& recipe);
   void generateVolume(const QString& recipe, const QString& parent);
   void exportMesh(bool vtk);
+  bool confirmFailedExport(bool vtk);
+  void clearExportReceipt();
+  void showExportReceipt(const QString& path, bool vtk, bool diagnostic);
   void syncVisibility();
   void updateProperties();
   using Completion = std::function<void()>;
@@ -130,6 +134,10 @@ class MainWindow : public QMainWindow {
   QAction* quality_action_ = nullptr;
   QAction* diagnose_action_ = nullptr;
   QAction* export_action_ = nullptr;
+  QWidget* receipt_ = nullptr;
+  QLabel* export_info_ = nullptr;
+  QString export_path_;
+  std::set<std::filesystem::path> failed_zones_;
   QProgressBar* progress_ = nullptr;
   QLabel* busy_elapsed_ = nullptr;
   QTimer* busy_timer_ = nullptr;

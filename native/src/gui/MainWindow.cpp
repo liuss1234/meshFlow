@@ -17,6 +17,9 @@
 #include <QDoubleSpinBox>
 #include <QStandardPaths>
 #include <QApplication>
+#include <QClipboard>
+#include <QDesktopServices>
+#include <QUrl>
 #include <QBrush>
 #include <QCheckBox>
 #include <QColor>
@@ -87,6 +90,7 @@ meshflow::PolyMesh loadZone(const fs::path& dir);
 constexpr int kGroupsRole = Qt::UserRole + 1;
 constexpr int kIndicesRole = Qt::UserRole + 2;
 constexpr int kIsCellRole = Qt::UserRole + 3;
+constexpr int kQualityLinkRole = Qt::UserRole + 4;
 enum MeshView { Exterior, Cutaway, FlatSection, OnePoly };
 
 QString type_name(const std::string& type) {
@@ -380,7 +384,8 @@ void MainWindow::buildUi() {
   prism_demo_->setMenu(examples);
   demo_action_->setToolTip("从示例 STEP 生成真实对偶多面体，仅在内存中运行");
   geometry_action_ = new QAction(toolIcon(Tool::Import), "打开几何", this);
-  mesh_action_ = new QAction(toolIcon(Tool::Folder), "打开网格", this);
+  mesh_action_ = new QAction(toolIcon(Tool::Folder), "重开原生网格", this);
+  mesh_action_->setToolTip("打开原生 polyMesh 目录或含 meshflow-zones.json 的多区目录，不是 CGNS/VTK 文件。");
   run_action_ = new QAction(toolIcon(Tool::Recipe), "运行配方", this);
   multi_action_ = new QAction(toolIcon(Tool::Recipe), "多区域网格", this);
   multi_action_->setObjectName("multiRegionImportAction");
@@ -683,6 +688,32 @@ void MainWindow::buildUi() {
 
   layout->addWidget(titleBar);
   layout->addWidget(horizontal_splitter,1);
+
+  // One receipt for all export entry points, outside the tab and workflow scroll areas.
+  receipt_ = new QWidget;
+  receipt_->setObjectName("exportResult");
+  auto* links = new QHBoxLayout(receipt_);
+  links->setContentsMargins(10,4,10,4);
+  export_info_ = new QLabel;
+  export_info_->setObjectName("exportReceipt");
+  export_info_->setTextFormat(Qt::PlainText);
+  export_info_->setTextInteractionFlags(Qt::TextSelectableByMouse);
+  export_info_->setWordWrap(true);
+  export_info_->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Preferred);
+  links->addWidget(export_info_,1);
+  auto* copy = new QPushButton("复制路径"); copy->setObjectName("copyExportPath");
+  auto* open = new QPushButton("打开文件夹"); open->setObjectName("openExportFolder");
+  links->addWidget(copy);
+  links->addWidget(open);
+  connect(copy, &QPushButton::clicked, this, [this] {
+    if (!export_path_.isEmpty()) QApplication::clipboard()->setText(export_path_);
+  });
+  connect(open, &QPushButton::clicked, this, [this] {
+    if (!export_path_.isEmpty() && !QDesktopServices::openUrl(QUrl::fromLocalFile(QFileInfo(export_path_).absolutePath())))
+      statusBar()->showMessage("未能打开文件夹，请复制路径后在资源管理器中查看。", 8000);
+  });
+  layout->addWidget(receipt_);
+  receipt_->hide();
   setCentralWidget(central);
 
   connect(demo_action_,&QAction::triggered,this,[this]{loadExample(false);});
@@ -737,6 +768,24 @@ void MainWindow::buildUi() {
   connect(workflow_, &Workflow::previewWalls, this, [this](const std::vector<int>& groups) {
     if (!current_mesh_) viewport_->setSelectedGroups(groups);
   });
+  connect(workflow_, &Workflow::localFacesSelected, this, [this](const std::vector<int>& groups) {
+    if (current_mesh_) return;
+    selectTreeGroups(groups); viewport_->setSelectedGroups(groups); updateProperties();
+  });
+  connect(workflow_, &Workflow::locateQualityRequested, this, [this](bool worst) {
+    QTreeWidgetItem* selected=nullptr;
+    for (QTreeWidgetItemIterator it(quality_tree_); *it; ++it) {
+      const int role=(*it)->data(0,kQualityLinkRole).toInt();
+      if (role==(worst ? 3 : 1)) { selected=*it; break; }
+      if (!worst && !selected && role==2) selected=*it;
+    }
+    if (!selected) return;
+    bottom_tabs_->setCurrentWidget(quality_tree_);
+    if (selected->parent()) selected->parent()->setExpanded(true);
+    quality_tree_->setCurrentItem(selected);
+    quality_tree_->scrollToItem(selected);
+    locateQuality(selected);
+  });
   connect(workflow_, &Workflow::faceSelected, this, [this](int group) {
     if (current_mesh_) return;
     selectTreeGroup(group); viewport_->setSelectedGroup(group); updateProperties();
@@ -762,6 +811,7 @@ void MainWindow::buildUi() {
     // 刚被隐藏的面若仍选中，Viewport 会把它移出选择；同步树选择与属性面板，
     // 避免隐藏后面仍显示为选中并参与重命名/属性统计。
     selectTreeGroups(viewport_->selectedGroups());
+    if (!current_mesh_) workflow_->pickedGroups(viewport_->selectedGroups());
     updateProperties();
   });
   connect(fit_action, &QAction::triggered, this, [this] {
@@ -780,7 +830,9 @@ void MainWindow::buildUi() {
   connect(top_action, &QAction::triggered, this, [this] {
     viewport_->setViewPreset(Viewport::ViewPreset::Top);
   });
+  clear_action->setObjectName("clearSelectionAction");
   connect(clear_action, &QAction::triggered, this, [this] {
+    workflow_->pickedGroups({});
     viewport_->setSelectedGroup(-1);
     viewport_->setHighlights({});
     tree_->clearSelection();
@@ -996,6 +1048,16 @@ void MainWindow::displayQualityReport(const meshflow::CheckReport& report,
 
   viewport_->setHighlights({});
   quality_tree_->clear();
+  // The report tree is cleared when browsing zones. CGNS still exports the whole set.
+  if (!report.pass) {
+    const bool firstFailure = failed_zones_.insert(current_mesh_directory_).second;
+    // Preserve what was known at export time, including the path. Re-checks
+    // must neither approve an earlier file nor repeat the same warning.
+    if (firstFailure && !export_path_.isEmpty()) {
+      export_info_->setText("后续质检未通过，请勿用于求解 · " + export_info_->text());
+      export_info_->setStyleSheet("color:#a32121;");
+    }
+  }
   last_quality_json_ = report.to_json();
   if (save_quality_button_ != nullptr) {
     save_quality_button_->setEnabled(true);
@@ -1208,7 +1270,11 @@ void MainWindow::displayQualityReport(const meshflow::CheckReport& report,
           violation_section,
           QString("[%1] %2").arg(q(violation.severity).toUpper(), q(violation.check)),
           format_metric(violation.value) + q(violation.unit), note);
-      locations(row,violation.check,violation.sample);
+      // Only validated samples are violations; never substitute worst-N for a missing sample.
+      if (!violation.sample.empty()) {
+        locations(row,violation.check,violation.sample);
+        row->setData(0,kQualityLinkRole,violation.severity=="warning" ? 2 : 1);
+      }
       const QColor color = violation.severity == "warning" ? QColor("#b45309")
                                                             : QColor("#b91c1c");
       row->setForeground(0, QBrush(color));
@@ -1223,7 +1289,9 @@ void MainWindow::displayQualityReport(const meshflow::CheckReport& report,
       for (const auto& [value, index] : entries) {
         values.push_back(QString("%1 (#%2)").arg(format_metric(value)).arg(index));
       }
-      locations(add_report_row(worst_section, q(metric), values.join("；")),metric,{});
+      auto* row=add_report_row(worst_section, q(metric), values.join("；"));
+      locations(row,metric,{});
+      if (metric=="non_orthogonality") row->setData(0,kQualityLinkRole,3);
     }
   }
 
@@ -1349,6 +1417,7 @@ void MainWindow::refreshMeshView(bool fit) {
 }
 
 void MainWindow::showMesh(meshflow::PolyMesh input, const QString& title) {
+  clearExportReceipt();
   current_mesh_ = std::move(input);
   const auto& mesh = *current_mesh_;
   const QSignalBlocker guard(tree_);
@@ -1624,6 +1693,9 @@ meshflow::PolyMesh loadZone(const fs::path& dir) {
 
 void MainWindow::setZones(Zones zones) {
   const QSignalBlocker guard(zone_picker_);
+  // A new input replaces the collection. Merely switching its displayed zone does not.
+  failed_zones_.clear();
+  clearExportReceipt();
   zones_ = std::move(zones);
   zone_picker_->clear();
   for (const auto& [name, path] : zones_)
@@ -2092,6 +2164,9 @@ void MainWindow::runRecipeFile(const QString& recipe_path, const QString& output
       for (const auto& warning : result.warnings) appendLog("警告：" + q(warning));
       if (directory.empty()) throw std::runtime_error("未找到可显示的 polyMesh 目录。");
       if (loadMeshDirectory(q(meshflow::utf8(directory)), guided)) {
+        QStringList warnings;
+        for (const auto& warning : result.warnings) warnings << q(warning);
+        workflow_->setGenerationWarnings(warnings);
         if (result.quality.topology.cells > 0) {
           displayQualityReport(result.quality, q(meshflow::utf8(output)));
         } else if (zones_.empty()) {
@@ -2107,8 +2182,8 @@ void MainWindow::onCheckQuality() {
   const auto& directory = current_mesh_directory_;
   try {
     const meshflow::CheckReport report = meshflow::check_mesh(*current_mesh_);
-    workflow_->checked(report.pass, report.metrics.max_non_orthogonality,
-                       report.metrics.max_skewness, report.metrics.negative_volumes,report.status=="warning");
+    side_->setCurrentIndex(0);
+    workflow_->checked(report);
     appendLog(q(report.format_text()));
     displayQualityReport(report, q(meshflow::utf8(directory)));
     if (bottom_tabs_ != nullptr) {
@@ -2129,15 +2204,70 @@ void MainWindow::onCheckQuality() {
 
 void MainWindow::onExportCgns() { exportMesh(false); }
 
+void MainWindow::clearExportReceipt() {
+  receipt_->hide();
+  export_info_->clear();
+  export_info_->setToolTip({});
+  export_path_.clear();
+}
+
+void MainWindow::showExportReceipt(const QString& path, bool vtk, bool diagnostic) {
+  export_path_ = QDir::toNativeSeparators(QFileInfo(path).absoluteFilePath());
+  QString title = vtk ? "已导出 · VTK" : "已导出 · CGNS";
+  if (diagnostic) title += " · 质检未通过，仅供诊断，不可用于求解";
+  else if (!vtk && !zones_.empty()) title += " · 已写出全部区域，不代表整机质检通过";
+  else if (last_quality_json_.empty()) title += " · 导出时未质检";
+  export_info_->setText(title + "\n" + export_path_);
+  export_info_->setToolTip(export_path_);
+  export_info_->setStyleSheet(diagnostic ? "color:#a32121;" : "");
+  receipt_->show();
+}
+
+bool MainWindow::confirmFailedExport(bool vtk) {
+  QMessageBox warning(QMessageBox::Warning, "质检未通过",
+      vtk ? "当前网格未通过质量硬阈值。VTK 仅用于诊断，不可用于求解。"
+          : "网格未通过质量硬阈值，已阻止导出求解用 CGNS。请先修正网格并重新质检。",
+      QMessageBox::NoButton, this);
+  if (!vtk) {
+    QStringList failedNames;
+    for (const auto& [name, path] : zones_)
+      if (failed_zones_.contains(path)) failedNames << q(name);
+    warning.setTextFormat(Qt::PlainText);
+    warning.setInformativeText(failedNames.isEmpty() ? "需要排查时，可选择「导出 VTK」。"
+        : "未通过区域：" + failedNames.join("、") + "。请切换到对应区域排查。所有区域将一起写出，不能跳过失败区。");
+  }
+  auto* cancel = warning.addButton("取消", QMessageBox::RejectRole);
+  auto* action = warning.addButton(vtk ? "仅导出诊断 VTK" : "返回质检", QMessageBox::ActionRole);
+  warning.setDefaultButton(cancel);
+  warning.setEscapeButton(cancel);
+  warning.exec();
+  if (warning.clickedButton() != action) return false;
+  if (vtk) return true;
+  side_->setCurrentIndex(0);
+  workflow_->goTo(Workflow::Quality);
+  bottom_tabs_->setCurrentWidget(quality_tree_);
+  return false;
+}
+
 void MainWindow::exportMesh(bool vtk) {
   if (running_ || !current_mesh_) return;
+  clearExportReceipt();
+  const bool failed = vtk ? failed_zones_.contains(current_mesh_directory_) : !failed_zones_.empty();
+  if (failed && !confirmFailedExport(vtk)) {
+    statusBar()->showMessage("质检未通过，本次未导出文件。", 5000);
+    return;
+  }
   const bool all = !vtk && !zones_.empty();
   const QString format = all ? QString("CGNS（QFlux 全部 %1 区）").arg(zones_.size()) :
                          vtk ? "VTK（当前区）" : "CGNS (QFlux 分区边界)";
-  const QString path = QFileDialog::getSaveFileName(this, "导出 " + format,
-      QDir(browse_directory_).filePath(vtk ? "mesh.vtk" : "mesh.cgns"), vtk ? "VTK (*.vtk)" : "CGNS (*.cgns)");
-  if (path.isEmpty()) return;
-  background("正在导出 " + format + "…", [this, path, vtk, all] {
+  const QString filename = failed ? "diagnostic-only.vtk" : vtk ? "mesh.vtk" : "mesh.cgns";
+  const QString path = QFileDialog::getSaveFileName(this, failed ? "质检未通过 · 仅导出诊断 VTK" : "导出 " + format,
+      QDir(browse_directory_).filePath(filename), vtk ? "VTK (*.vtk)" : "CGNS (*.cgns)");
+  if (path.isEmpty()) {
+    statusBar()->showMessage("已取消导出，未写入文件。", 5000);
+    return;
+  }
+  background("正在导出 " + format + "…", [this, path, vtk, all, failed] {
     if (all) {
       std::map<std::string, meshflow::PolyMesh> others;
       meshflow::MeshZones views;
@@ -2148,10 +2278,11 @@ void MainWindow::exportMesh(bool vtk) {
       meshflow::write_qflux_cgns(views, nativePath(path));
     } else if (vtk) meshflow::export_vtk(*current_mesh_, nativePath(path));
     else meshflow::write_cgns(*current_mesh_, nativePath(path), meshflow::CgnsMode::qflux);
-    return [this, path]{
-      workflow_->exported(path);
-      appendLog("已导出：" + path);
-      statusBar()->showMessage("网格导出完成", 5000);
+    return [this, path, vtk, failed] {
+      if (!failed) workflow_->exported();
+      showExportReceipt(path, vtk, failed);
+      appendLog((failed ? "质检未通过，仅导出诊断 VTK：" : "已导出：") + path);
+      statusBar()->showMessage(failed ? "质检未通过，已导出诊断 VTK，不可用于求解" : "网格导出完成", 5000);
     };
   });
 }
@@ -2202,7 +2333,7 @@ void MainWindow::updateProperties() {
 void MainWindow::onTreeSelectionChanged() {
   const std::vector<int> groups = selectedTreeGroups();
   updateProperties();
-  if (!current_mesh_ && groups.size()==1) workflow_->picked(groups.front());
+  if (!current_mesh_) workflow_->pickedGroups(groups);
   viewport_->setSelectedGroups(groups);
 }
 
@@ -2293,7 +2424,7 @@ void MainWindow::selectTreeGroups(const std::vector<int>& groups) {
 void MainWindow::onViewportSelectionChanged(const std::vector<int>& groups) {
   selectTreeGroups(groups);
   updateProperties();
-  if (!current_mesh_ && groups.size() == 1) workflow_->picked(groups.front());
+  if (!current_mesh_) workflow_->pickedGroups(groups);
   if (groups.empty()) {
     statusBar()->showMessage("已取消选择", 2000);
   } else {
@@ -2336,6 +2467,7 @@ void MainWindow::hideSelectedGroups() {
   viewport_->setHiddenGroups(hidden);
   syncVisibility();
   selectTreeGroups(viewport_->selectedGroups());
+  if (!current_mesh_) workflow_->pickedGroups(viewport_->selectedGroups());
   updateProperties();
   appendLog(QString("已隐藏 %1 个所选面；可右键“显示全部”恢复").arg(groups.size()));
   statusBar()->showMessage(QString("已隐藏 %1 个所选面").arg(groups.size()), 4000);
@@ -2439,6 +2571,7 @@ void MainWindow::onEntityPicked(int group, int entity) {
 }
 
 void MainWindow::onNothingPicked() {
+  workflow_->pickedGroups({});
   tree_->clearSelection();
   statusBar()->showMessage("未拾取到面", 3000);
 }

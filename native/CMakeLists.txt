@@ -167,6 +167,11 @@ if(MESHFLOW_BUILD_GUI)
   add_test(NAME gui_workflow COMMAND gui_workflow_tests)
   set_tests_properties(gui_workflow PROPERTIES ENVIRONMENT "QT_QPA_PLATFORM=offscreen" TIMEOUT 180)
 
+  add_executable(gui_ux_tests tests/test_gui_ux.cpp)
+  target_link_libraries(gui_ux_tests PRIVATE meshflow_widgets)
+  add_test(NAME gui_ux COMMAND gui_ux_tests)
+  set_tests_properties(gui_ux PROPERTIES ENVIRONMENT "QT_QPA_PLATFORM=offscreen" TIMEOUT 180)
+
   add_executable(gui_run_tests tests/test_gui_run.cpp)
   target_link_libraries(gui_run_tests PRIVATE meshflow_widgets)
   add_test(NAME gui_run COMMAND gui_run_tests)
