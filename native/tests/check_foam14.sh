@@ -55,7 +55,10 @@ for id in {01..13}; do
       printf '%s,%s,2,missing\n' "$model" "$mode" | tee -a "$out/results.csv"
       continue
     fi
+    (cd "$work/constant/polyMesh"; sha256sum points faces owner neighbour boundary) > "$path.mesh.sha256"
+    if [[ -f $src/meshflowLayers ]]; then (cd "$src"; sha256sum meshflowLayers) >> "$path.mesh.sha256"; fi
     rc=0; checkMesh -case "$work" -constant -noFunctionObjects -nonOrthThreshold 65 > "$path" 2>&1 || rc=$?
+    sha256sum "$path" > "$path.sha256"
     verdict=failed
     if [[ $rc == 0 ]] && grep -Eq '^[[:space:]]*Mesh OK\.[[:space:]]*$' "$path" &&
        grep -Eq '^End[[:space:]]*$' "$path" && ! grep -Eq 'Failed [0-9]+ mesh checks?|FOAM FATAL' "$path"; then

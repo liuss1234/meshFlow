@@ -1,6 +1,8 @@
 #!/usr/bin/env bash
 # bash check_ports.sh <job-with-QFlux> <new-evidence-dir>
-[[ $# == 2 && -d $1/QFlux ]] || exit 2
+[[ ( $# == 2 || ( $# == 3 && $3 == --off ) ) && -d $1/QFlux ]] || exit 2
+first=matched; expected=12
+if [[ ${3:-} == --off ]]; then first=generated; expected=16; fi
 phase=$(realpath "$1"); out=$(realpath -m "$2")
 mkdir -- "$out" || exit 2
 source /opt/openfoam14/etc/bashrc >/dev/null || exit 2
@@ -37,9 +39,14 @@ solvers {}
 EOF
 printf 'profile,zone,degrees,exit,verdict\n' > "$out/results.csv"
 checked=0;failed=0
-for key in matched assembled; do
+for key in "$first" assembled; do
   for model in inlet outlet stator rotor; do
-    if [[ $key == matched ]]; then
+    report=quality_checks.json
+    if [[ $key == generated ]]; then
+      zone=$phase/run/$model
+      if [[ $model == rotor ]]; then zone=$phase/blades; fi
+      report=product_checks.json
+    elif [[ $key == matched ]]; then
       [[ $model == rotor || $model == stator ]] || continue
       zone=$phase/QFlux/matched/$model
     else
@@ -48,6 +55,8 @@ for key in matched assembled; do
     src="$zone/constant/polyMesh"
     cp -- "$src"/{points,faces,owner,neighbour,boundary} "$work/constant/polyMesh/"
     (cd "$work/constant/polyMesh"; sha256sum points faces owner neighbour boundary) > "$out/$key-$model.sha256"
+    if [[ -f $src/meshflowLayers ]]; then (cd "$src"; sha256sum meshflowLayers) >> "$out/$key-$model.sha256"; fi
+    sha256sum "$zone/$report" > "$out/$key-$model.quality.sha256"
     for lim in 65 80; do
       path="$out/$key-$model-$lim.log"
     rc=0; checkMesh -case "$work" -constant -noFunctionObjects -nonOrthThreshold "$lim" > "$path" 2>&1 || rc=$?
@@ -64,5 +73,5 @@ for key in matched assembled; do
     done
   done
 done
-printf 'OF14 matched and assembled 65/80: %d/%d OK\n' "$((checked-failed))" "$checked"
-[[ $checked == 12 && $failed == 0 ]]
+printf 'OF14 pre-assembly and assembled 65/80: %d/%d OK\n' "$((checked-failed))" "$checked"
+[[ $checked == "$expected" && $failed == 0 ]]

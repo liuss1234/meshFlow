@@ -137,3 +137,12 @@ if ($LASTEXITCODE) {throw 'linear FV diagnostic failed'}
 ## 表面重分组或前沿改变（cut03 起）
 
 固定 STEP/配方/门槛与 26 组全量验收照常执行。原同拓扑 fv_columns.py 和 audit_joint_disks.py 遇到壁面指纹变化必须停止，不能屏蔽断言或改按编号匹配。此时用 `py -B tests/remesh_audit.py <旧批次> <新批次> <旧热点目录> <新热点目录> <新对照目录>`，保留两侧全样本 FV 分布、精确同底面配对、未配对的 old_only/new_only、背面和各壁面的实测记录。角度、丢失/新增面另外跑 track_extremes.py。8025 同时验收开启和关闭可选修复，装配后再核对 21 条测线、几何指纹、两侧命名与覆盖率。见 [cut03](../examples/fan8025/CUT03.md)。
+
+## 合并开发版：终态支撑与回读证据
+
+- `generated` 仍是收口后、可选修复前的实网格。打开可选修复时，先让后续聚合选择确定邻居；关闭时不执行这段优化。两种模式都保存 `contact-input`，之后只针对终态低权重邻接作一次局部构造。用 `--trace-stages` 比较它和 `final`；不能把这一步的贡献算成原始布点的改善。
+- 受约束选点冻结物理边界、棱柱和收口点，拒绝后恢复原坐标与体积矩。仅在一侧为层、另一侧为孤立核心四面体且不能移动时，才尝试正重心坐标的 1→4 内点剖分：不切层顶，不改变四张外面，明确增加 3 个核心四面体，并检查内外权重、邻居、体积比、偏斜、角度及方向秩。没有合格候选则保持原状、记录 `unplaced`，终检照常失败。计数见 `manifest.json → stats.meshing.dual_grading.fv_guard.contacts`。
+- 原 `regress_step.py` 命令会逐个运行 `quality --product`，校验 CLI、重开网格（包括 `meshflowLayers`）、生成报告和严格报告的摘要。只有连续量的读写舍入比对使用相对误差 1e-12；层数、面号、判定结果、拓扑及门槛不作近似。OF14 需原日志及网格哈希，不能只交 CSV。旧批次无新证据时不自动补绿。对已完成的新批次只做重新汇总，使用 `--collect --report-tag <新英文名>` 避免覆盖旧表。
+- 另跑 `python -B tests/fv_regression.py <kit/runs/批次> <全新输出目录> --exports`。它用独立的投影面积一阶矩和有符号体积复算，并核对 CGNS/VTK、低权重、反向支撑、夹角、邻接体积比、线性 GG 和二次场 QR。保留原包 `audit.py` 的结果；顶点均值法和投影面积法不同，不能将差异算作几何改善，也不能用补验覆盖超时或旧门禁失败。
+- 风扇 OFF 仍使用四份冻结输入加 `--no-optional-repair`，不做匹配尺寸的可选优化。成功装配、CGNS 独立回读与两进程 QFlux 验证后，执行 `bash tests/check_ports.sh <案例目录> <全新日志目录> --off`，再执行 `python -B examples/fan8025/product_gate.py <案例目录> <日志目录> <新回执.json> --off`。应有 4 个原区及 4 个裁剪区 × 65°/80° = 16 份验证，缺一即不放行。ON 不加这两个 `--off`，仍需 2 个匹配区及 4 个裁剪区共 12 份。失败时不跳过严格检查强行导出。
+- 脚本反例：`python -B tests/test_product_gate.py`、`python -B tests/test_strict_readback.py`、`python -B examples/fan8025/test_precut.py`。预裁剪需 NumPy + Shapely ≥2.1，回读还需 h5py 和 VTK。独立桌面 GUI 复测与整机放行另计；这些诊断不验证流场精度。

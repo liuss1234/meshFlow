@@ -3,6 +3,7 @@ import argparse, csv, hashlib, html, json, os, re, subprocess, sys
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import redirect_stdout
 from pathlib import Path
+import strict_readback
 
 
 def load(path):
@@ -46,6 +47,7 @@ def metrics(folder,item,engine):
     if digest(d/'recipe.json')!=item['recipe_sha256'] or digest(d/'fluid.step')!=item['model_sha256']:
         raise ValueError('batch input modified')
     if (d/'audit_error.json').exists():raise ValueError(load(d/'audit_error.json')['error'])
+    if receipt.get('run_exit')!=0:raise ValueError('generation failed: '+str(receipt.get('run_exit')))
     if receipt.get('check_exit')!=0:raise ValueError('polyMesh check failed')
     q=load(d/'mesh/quality_checks.json');a=load(d/'audit.json');m=q['metrics'];t=q['topology']
     if not (a['cgns_polyMesh_match'] and a['vtk_counts_and_coordinates'] and a['cells']==t['cells']==receipt['cells']):
@@ -100,7 +102,10 @@ def foam14(out,distro):
     return subprocess.run(prefix+['bash',path(script),path(out),path(dest)]).returncode
 
 
-def report(folder,items,previous,require_foam=False):
+def report(folder,items,previous,require_foam=False,tag=''):
+    suffix='-'+tag if tag else ''
+    if tag and any((folder/(k+suffix+ext)).exists() for k,ext in [('gate','.json'),('comparison','.csv'),('REPORT','.html')]):
+        raise ValueError('use a fresh report tag')
     engine=load(folder/'engine.json'); rows=[];summary={};failures=[]
     logs=folder/'foam14'/'results.csv'
     external={}
@@ -112,7 +117,7 @@ def report(folder,items,previous,require_foam=False):
                     k=record['model']+'/'+record['mode']
                     if k in external:raise ValueError('duplicate OpenFOAM receipt')
                     if record['verdict']=='missing':missing.add(k)
-                    external[k]=record['exit']=='0' and record['verdict']=='ok'
+                    external[k]=strict_readback.verified_external(folder/k,logs.parent,k,record)
         summary['foam14']={'checked':len(external)-len(missing),'passed':sum(external.values()),'missing':len(missing)}
         if len(external)!=26 or missing:failures.append('incomplete OpenFOAM checks')
     for item in items:
@@ -123,6 +128,10 @@ def report(folder,items,previous,require_foam=False):
             r.update(metrics(folder,item,engine))
         except Exception as e:
             r.update(status='failed',audit='failed',error=str(e));failures.append(key)
+        try:
+            r['product']=strict_readback.verify(d,engine['cli_sha256'])
+        except Exception as e:
+            r.update(product='failed',product_error=str(e));failures.append(key+': product')
         if 'foam14' in summary:
             r['foam14']='ok' if external.get(key) else 'missing' if key in missing or key not in external else 'failed'
             if not external.get(key):failures.append(key+': OpenFOAM')
@@ -147,11 +156,12 @@ def report(folder,items,previous,require_foam=False):
         batch=[r for r in rows if r['case'].endswith('/'+mode)]
         summary[mode]={s:sum(r['status']==s for r in batch) for s in ['ok','warning','failed']}
         summary[mode].update(generated=sum(r.get('run_exit')==0 for r in batch),audited=sum(r['audit']=='ok' for r in batch))
+    summary['product']={v:sum(r['product']==v for r in rows) for v in ('ok','warning','failed')}
     summary.update(failures=failures,engine=engine,baseline=previous.name if previous else None)
-    (folder/'gate.json').write_text(json.dumps(summary,indent=2,ensure_ascii=False),'utf8')
-    with (folder/'comparison.csv').open('w',encoding='utf-8-sig',newline='') as f:
+    (folder/('gate'+suffix+'.json')).write_text(json.dumps(summary,indent=2,ensure_ascii=False),'utf8')
+    with (folder/('comparison'+suffix+'.csv')).open('w',encoding='utf-8-sig',newline='') as f:
         w=csv.DictWriter(f,dict.fromkeys(k for row in rows for k in row));w.writeheader();w.writerows(rows)
-    columns={'status':'质量','audit':'回读','cells':'单元','max_deg':'最大角 °','warn_faces':'>65°','fail_faces':'>90°',
+    columns={'status':'原生/文件','product':'产品复检','audit':'回读','cells':'单元','max_deg':'最大角 °','warn_faces':'>65°','fail_faces':'>90°',
              'weight':'最小权重','max_skew':'最大偏斜','twist':'最小扭曲','vc_bad':'VC≤0.01','vc_min':'最小 VC',
              'cover4_pct':'完整四层 %','first_p50_min_mm':'首层 P50 下限 mm','first_p50_max_mm':'首层 P50 上限 mm','sec':'划分 s'}
     if 'foam14' in summary:columns['foam14']='OF14 原网格'
@@ -162,13 +172,13 @@ def report(folder,items,previous,require_foam=False):
         return '<td>'+s+'</td>'
     body=''.join('<tr class="'+r['status']+'"><th><a href="'+r['case']+'/run.log">'+r['case']+'</a></th>'+''.join(cell(r,k) for k in columns)+'</tr>' for r in rows)
     page='''<!doctype html><meta charset="utf-8"><title>MeshFlow · 13 例回归</title><style>body{font:14px/1.6 'Microsoft YaHei',sans-serif;color:#18354a;margin:28px}table{border-spacing:0;font-variant-numeric:tabular-nums;font-size:13px}td,th{white-space:nowrap;padding:6px 10px;text-align:right;border-bottom:1px solid #dbe5eb}th{background:#e9f1f5;position:sticky;left:0;text-align:left}thead th{top:0;z-index:1}a{color:#155987}.ok td:nth-child(2){color:#007347}.warning td:nth-child(2){background:#fff1ce}.failed{background:#ffd4d4}</style>'''
-    page+=f'<h1>MeshFlow　/　13 例 × 2 模式　{folder.name}</h1><p>旧 → 新；相同值只显示一次。VC 为单元体积与最大邻居体积之比，上限 1。首层列是指定各壁面的 P50 范围。时间受并发负载影响。<br>单击例名看日志。<a href="comparison.csv">详细 CSV（含拓扑与各壁面首高）</a> · <a href="gate.json">核验记录</a></p>'
+    page+=f'<h1>MeshFlow　/　13 例 × 2 模式　{folder.name}</h1><p>旧 → 新；相同值只显示一次。VC 为单元体积与最大邻居体积之比，上限 1。首层列是指定各壁面的 P50 范围。时间受并发负载影响。<br>单击例名看日志。<a href="comparison{suffix}.csv">详细 CSV（含拓扑与各壁面首高）</a> · <a href="gate{suffix}.json">核验记录</a></p>'
     for mode in ('poly','prism'):
         q=summary[mode];page+=f'<p><b>{mode}</b>：生成 {q["generated"]}，独立回读 {q["audited"]}，无警告 {q["ok"]}，有警告 {q["warning"]}，失败 {q["failed"]}。</p>'
     if 'foam14' in summary:page+=f'<p>OpenFOAM 14 原网格 <b>{summary["foam14"]["passed"]}/26</b> 通过，<a href="foam14/results.csv">复核记录</a>（未改写网格）。</p>'
     if failures:page+='<p>需处理：'+html.escape(', '.join(failures))+'</p>'
     page+='<table><thead><tr><th>模型 / 模式</th>'+''.join('<th>'+x+'</th>' for x in columns.values())+'</tr></thead><tbody>'+body+'</tbody></table>'
-    (folder/'REPORT.html').write_text(page,'utf8');print(summary,flush=True)
+    (folder/('REPORT'+suffix+'.html')).write_text(page,'utf8');print(summary,flush=True)
     if failures:raise SystemExit(1)
 
 
@@ -177,6 +187,7 @@ def main():
     p.add_argument('--exe',required=True,type=Path);p.add_argument('--compare',type=name);p.add_argument('--collect',action='store_true')
     p.add_argument('--jobs',type=int,choices=range(1,5),default=1,help='independent meshing subprocesses (default: sequential)')
     p.add_argument('--foam14',metavar='DISTRO',help='require all 26 raw meshes to pass Foundation checkMesh 14; WSL distro on Windows')
+    p.add_argument('--report-tag',type=name,default=None,help='new filenames for an independent collection, without changing old receipts')
     a=p.parse_args();kit=a.kit.resolve(strict=True);exe=a.exe.resolve(strict=True);out=kit/'runs'/a.batch
     ref=load(kit/'selected.json')['cases'];old=kit/'runs'/a.compare if a.compare else None
     if old and (not (old/'engine.json').exists() or old==out):p.error('use a distinct complete comparison batch')
@@ -193,6 +204,7 @@ def main():
     if load(out/'engine.json')['cli_sha256']!=digest(exe):raise ValueError('wrong executable')
     if not a.collect:
         # Run the kit's independent reader only on this batch, never change old receipts.
+        strict_readback.run_batch(out,exe)
         sys.path.insert(0,str(kit));import audit
         for item in ref:
             d=out/item['model']/item['mode']
@@ -207,7 +219,7 @@ def main():
         try:rc=foam14(out,a.foam14)
         except (OSError,subprocess.CalledProcessError) as e:
             print('OpenFOAM validation unavailable:',e,file=sys.stderr);rc=2
-    report(out,ref,old,bool(a.foam14))
+    report(out,ref,old,bool(a.foam14),a.report_tag or '')
     if rc:raise SystemExit(rc)
 
 if __name__=='__main__':main()

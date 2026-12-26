@@ -55,7 +55,7 @@ def couple(inputs, dest, exe, pair):
         poly = folder/'constant/polyMesh'
         subprocess.run([exe,'match-size',src/'constant/polyMesh',links,poly,str(budget)],check=True)
         with (folder/'check.log').open('wb') as log:
-            subprocess.run([exe,'quality',poly,'--json',folder/'quality_checks.json'],stdout=log,stderr=subprocess.STDOUT,check=True)
+            subprocess.run([exe,'quality',poly,'--product','--json',folder/'quality_checks.json'],stdout=log,stderr=subprocess.STDOUT,check=True)
         new = skin(folder,tag,y)
         if len(new[0])!=len(data[t][0]) or not sh.equals_exact(new[0], data[t][0], 1.e-10).all():
             raise ValueError('Interface footprint/ordering changed')

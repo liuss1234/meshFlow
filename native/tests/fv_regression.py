@@ -65,7 +65,49 @@ def reconstruction(centres, faces, owner, neighbour, vol):
     return errors, cond
 
 
-def measure(folder):
+def check_exports(mesh,points,owner,nbr,count,nodes,cells):
+    """Independent signed connectivity check; no execution or rewriting of kit scripts."""
+    import h5py
+    from vtkmodules.vtkIOLegacy import vtkUnstructuredGridReader
+    from vtkmodules.util.numpy_support import vtk_to_numpy
+    nf,ni=len(owner),len(nbr)
+    def require(condition,label):
+        if not condition:raise ValueError('export: '+label)
+    require(len(count)==nf and np.all(owner[:ni]<nbr),'addressing')
+    with h5py.File(mesh/'mesh.cgns','r') as data:
+        zone=data['base/Zone1']
+        def values(key):return zone[key+'/ data'][...].ravel()
+        require(list(zone[' data'][...].ravel())==[len(points),cells,0],'zone size')
+        for d,axis in enumerate('XYZ'):
+            require(np.array_equal(points[:,d],values('GridCoordinates/Coordinate'+axis)),'points')
+        start=values('NGON_n/ElementStartOffset')
+        require(start[0]==0 and np.array_equal(np.diff(start),count),'NGON offsets')
+        require(np.array_equal(values('NGON_n/ElementConnectivity')-1,nodes),'NGON winding')
+        refs=values('NFACE_n/ElementConnectivity').astype(np.int64)
+        index=values('NFACE_n/ElementStartOffset').astype(np.int64)
+        require(index[0]==0 and index[-1]==len(refs)==nf+ni and len(index)==cells+1 and
+                np.all(np.diff(index)>=4),'NFACE offsets')
+        cell=np.repeat(np.arange(cells),np.diff(index))
+        for sign,expected in [(1,owner),(-1,nbr)]:
+            use=sign*refs>0
+            ids=sign*refs[use]-1
+            require(np.array_equal(np.sort(ids),np.arange(len(expected))) and
+                    np.array_equal(expected[ids],cell[use]),'NFACE signs or multiplicity')
+        covered=np.zeros(nf-ni,dtype=np.int32)
+        for name in zone['ZoneBC']:
+            i,j=map(int,values('ZoneBC/'+name+'/PointRange'))
+            require(ni<i<=j<=nf,'boundary range')
+            covered[i-ni-1:j-ni]+=1
+        require(np.all(covered==1),'boundary coverage')
+        cad=mesh.parents[3].parent/'models'/mesh.parent.parent.name/'geometry.json'
+        require(len(zone['ZoneBC'])==len(json.loads(cad.read_bytes())['faces']),'CAD patches')
+    reader=vtkUnstructuredGridReader();reader.SetFileName(str(mesh/'mesh.vtk'));reader.Update()
+    output=reader.GetOutput()
+    require(output.GetNumberOfCells()==cells and output.GetNumberOfPoints()==len(points),'VTK counts')
+    require(np.allclose(vtk_to_numpy(output.GetPoints().GetData()),points,atol=1.e-12,rtol=1.e-7),'VTK coordinates')
+
+
+def measure(folder, *, exports=False):
     digest = hashlib.sha256()
     def payload(name):
         data = (folder/name).read_bytes()
@@ -76,6 +118,7 @@ def measure(folder):
     p = np.fromstring(payload('points').translate(None,b'()'), sep=' ').reshape(-1,3)
     rings = payload('faces')
     digest.update((folder/'boundary').read_bytes())
+    if (folder/'meshflowLayers').is_file():digest.update((folder/'meshflowLayers').read_bytes())
     count = np.fromiter((int(i) for i in re.findall(rb'(?m)^(\d+)\(',rings)), dtype=np.int64)
     node = np.fromstring(re.sub(rb'\d+\(',b' ',rings).replace(b')',b' '), dtype=np.int32, sep=' ')
     if count.size != nf or count.sum()!=len(node) or count.min()<3:
@@ -95,6 +138,9 @@ def measure(folder):
         raise ValueError('zero-area face')
     unit = area_vec/area[:,None]
     f = mid + total((a+b)*dot(tri,unit[face])[:,None])/(3*area[:,None])
+    legacy_volume=dot(mid[ni:]-p.mean(0),area_vec[ni:]).sum()/3
+    if exports:
+        check_exports(folder.parent.parent,p,owner,nbr,count,node,nc)
     del a,b,p,node,nxt,rings,tri,face,mid
     def accumulate(v):
         return np.bincount(owner, weights=v, minlength=nc) - np.bincount(nbr, weights=v[:ni], minlength=nc)
@@ -111,6 +157,10 @@ def measure(folder):
     volume = vp-vn
     if not np.all(volume>0):
         raise ValueError('nonpositive volume')
+    if exports:
+        declared = json.loads((folder.parent.parent/'quality.json').read_bytes())['total_volume']
+        if not np.isclose(volume.sum(),declared,rtol=1.e-7,atol=1.e-16):
+            raise ValueError('projected FV volume mismatch')
     c = ref + .75*(mp-mn)/volume[:,None]
     left = dot(f-c[owner],unit)
     right = dot(c[nbr]-f[:ni],unit[:ni])
@@ -122,7 +172,12 @@ def measure(folder):
     unsupported[:ni] |= right<=0
     if (np.abs(left[:ni])+np.abs(right)==0).any():
         raise ValueError('undefined interpolation weights')
-    weight = np.abs(left[:ni])/(np.abs(left[:ni])+np.abs(right))
+    # Invalid supports have no positive interpolation weight. Retain a finite
+    # diagnostic for GG only and flag every sign failure explicitly.
+    supported = ~unsupported[:ni]
+    fraction = np.minimum(left[:ni][supported],right[supported])/gap[supported]
+    weight = np.divide(left[:ni],gap,out=np.full(ni,.5),where=supported)
+    ratios = np.minimum(volume[owner[:ni]],volume[nbr])/np.maximum(volume[owner[:ni]],volume[nbr])
     interp = f.copy()
     interp[:ni] = c[owner[:ni]]+weight[:,None]*delta
     def gg(sample):
@@ -138,11 +193,18 @@ def measure(folder):
     mask = np.isfinite(qr).all(axis=1)
     worst = int(error.argmax())
     metrics = dict(mesh_sha256=digest.hexdigest(), cells=nc, orientation_invalid=int(unsupported.sum()),
+                   low_weights=int((fraction<.05).sum()), min_weight=float(fraction.min()) if len(fraction) else None,
+                   min_volume_ratio=float(ratios.min()), volume_ratio_lt001=int((ratios<.01).sum()),
+                   low_ids=' '.join(map(str,np.flatnonzero(supported)[fraction<.05][:128])),
                    over65=int((angle>65).sum()), over80=int((angle>80).sum()),
                    area65_pct=100*area[:ni][angle>65].sum()/area[:ni].sum(), angle_max=angle.max(),
                    min_volume=volume.min(), min_owner_distance=left.min(),min_neighbour_distance=right.min(),
                    valid_qr=int(mask.sum()), deficient=int((~mask).sum()), deficient_ids=' '.join(map(str,np.flatnonzero(~mask)[:128])),
                    gg_worst=worst,gg_max=error[worst],gg_worst_xyz_mm=json.dumps((1000*c[worst]).tolist()))
+    if exports:
+        metrics.update(exports_verified=True,projected_volume=volume.sum(),declared_volume=declared,
+                       legacy_volume=legacy_volume,legacy_relative_difference=abs(legacy_volume/declared-1),
+                       projected_relative_difference=abs(volume.sum()/declared-1))
     for name, values in [('gg',error),('exact_face',exact),('ls',qr[mask,0]),('wls',qr[mask,1]),('wls_cond',cond[mask])]:
         for percentile, value in zip([50,95,99],summarize(values)):
             metrics[f'{name}_p{percentile}'] = value
@@ -153,6 +215,7 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument('batch', type=Path)
     ap.add_argument('output', type=Path)
+    ap.add_argument('--exports',action='store_true',help='verify CGNS/VTK against polyMesh and signed FV volume')
     args = ap.parse_args()
     items = json.loads((args.batch.parent.parent/'selected.json').read_bytes())['cases']
     engine = json.loads((args.batch/'engine.json').read_bytes())['cli_sha256']
@@ -168,8 +231,8 @@ def main():
                 raise ValueError('input or engine changed')
             if receipt['run_exit']=='timeout':
                 raise ValueError('timeout: mesh unavailable')
-            row.update(measure(d/'mesh'/'constant'/'polyMesh'))
-            row['status']='measured'
+            row.update(measure(d/'mesh'/'constant'/'polyMesh',exports=args.exports))
+            row['status']='failed' if (row['orientation_invalid'] or row['low_weights'] or row['deficient']) else 'measured'
         except Exception as error:
             row['reason']=str(error)
         rows.append(row)

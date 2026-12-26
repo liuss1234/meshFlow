@@ -48,8 +48,12 @@ def verify_source(zone, src):
     require(m['input_sha256'] == SHA256 and m['units'] == 'm' and
             recipe['geometry']['solid_id'] == solid and len(m['patches']) == count,
             f'{zone}: wrong geometry, units or patch count')
-    require(read_json(src/'quality_checks.json')['pass'], f'{zone}: failed input mesh')
-    hashes = {Path(item['path']).name: item['sha256'] for item in m['artifacts']}
+    from product_gate import valid_product
+    require(read_json(src/'quality_checks.json')['pass'] and
+            valid_product(read_json(src/'product_checks.json'), generated=True) and
+            m['product_status'] in ('ok','warning'), f'{zone}: failed product quality')
+    hashes = {Path(item['path'].replace('\\','/')).name: item['sha256'] for item in m['artifacts']}
+    require(hashes.get('product_checks.json')==digest(src/'product_checks.json'), f'{zone}: stale product check')
     names = ['points', 'faces', 'owner', 'neighbour', 'boundary']
     if zone == 'rotor':
         names.append('meshflowLayers')
@@ -436,7 +440,7 @@ def assemble(inputs, out, exe, joint_sizes=False, precut=False):
         regions[name] = r
         path = out/z/'constant/polyMesh'
         with (out/z/'quality.log').open('wb') as log:
-            check = subprocess.run([exe,'quality',path,'--json',out/z/'quality_checks.json'],
+            check = subprocess.run([exe,'quality',path,'--product','--json',out/z/'quality_checks.json'],
                            stdout=log,stderr=subprocess.STDOUT)
             if check.returncode:
                 failed.append(z)
