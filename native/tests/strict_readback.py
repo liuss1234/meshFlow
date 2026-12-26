@@ -38,6 +38,31 @@ def same_layers(a,b):
     return a==b
 
 
+def wall_evidence_matches(generated, reopened, requested):
+    """A bare polyMesh knows measured depths but not a uniform recipe's target.
+
+    Do not turn an observed maximum into evidence of completeness: prove it
+    from the original request and every recorded column. A local plan must
+    survive verbatim; the observed maximum can never replace a v3 plan.
+    """
+    if not isinstance(generated,dict) or not isinstance(reopened,dict):return False
+    if generated.keys()!=reopened.keys() or bool(generated)!=(requested is not None):return False
+    if generated and (type(requested) is not int or requested<=0):return False
+    for name,wall in generated.items():
+        read=reopened[name]
+        source=wall.get('target_source')
+        if source=='recipe' and read.get('target_source')=='observed_max':
+            columns=read['columns']
+            if not (type(columns) is int and columns>0 and
+                    read['target_layers']==requested and read['complete_columns']==columns and
+                    read['depth_histogram']=={str(requested):columns} and
+                    read['reduced_columns']==0 and read['terminated_facets']==0):return False
+            read=dict(read,target_source='recipe')
+        if source=='recipe' and wall['target_layers']!=requested:return False
+        if source not in ('recipe','local_plan') or not same_layers(wall,read):return False
+    return True
+
+
 def verify(folder,engine):
     root=folder/'strict'; mesh=folder/'mesh'
     rec=load(root/'receipt.json'); manifest=load(mesh/'manifest.json')
@@ -54,10 +79,20 @@ def verify(folder,engine):
         raise ValueError('product check failed: generated='+a['status']+', reopened='+b['product_status'])
     if not (a['status']==manifest['product_status']==b['product_status'] and a['criteria']==b['criteria']):
         raise ValueError('generation/readback status or criteria differ')
-    for key in ['cells','points','faces','internal_faces','boundary_faces','cell_types']:
-        if a['topology'][key]!=b['topology'][key]:raise ValueError('reopened topology: '+key)
-    if a['fv_stencil']!=b['fv_stencil'] or not same_layers(a.get('wall_layers'),b.get('wall_layers')):
-        raise ValueError('reopened stencil or wall layers differ')
+    if a['topology']!=b['topology']:raise ValueError('reopened topology differs')
+    for key in ('min_face_weight','low_weight_faces','min_cell_volume','min_volume_ratio',
+                'negative_volumes','max_non_orthogonality','max_skewness'):
+        if not same_layers(a['metrics'][key],b['metrics'][key]):
+            raise ValueError('reopened FV metric differs: '+key)
+    if a['fv_stencil']!=b['fv_stencil'] or not same_layers(a['fv_skew'],b['fv_skew']):
+        raise ValueError('reopened stencil or skewness differs')
+    recipe=folder/'recipe.json'
+    if not (sha(recipe)==manifest['recipe_sha256']==artifacts['recipe.json']==
+            sha(mesh/'recipe.json')==load(folder/'receipt.json')['recipe_sha256']):
+        raise ValueError('recipe changed since generation')
+    requested=load(recipe).get('boundary_layer',{}).get('layers')
+    if not wall_evidence_matches(a['wall_layers'],b['wall_layers'],requested):
+        raise ValueError('reopened wall records disagree with recipe or generation')
     return b['product_status']
 
 
