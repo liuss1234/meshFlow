@@ -53,6 +53,8 @@ PolyMesh read_polymesh(const std::filesystem::path& directory);
 
 // 按 owner/neighbour 反推单元列表（polyMesh 文件本身不保存单元表）。
 void build_cells(PolyMesh& mesh);
+// Re-trace and validate v3 columns after changing face IDs without re-inferring cell types.
+void rebuild_layer_columns(PolyMesh& mesh);
 
 // 由单元表构建完整网格：内部面在前、边界按 patch 名聚合成连续段。
 // boundary_lookup 的键是排序后的节点索引，patch_types 映射 name -> (type, bc)。

@@ -181,6 +181,8 @@ int main(int argc, char** argv) {
     require(cases.size()==1, "expected new case directory");
     const QDir output(folder.filePath(cases.first()));
     auto recipe = meshflow::load_recipe(output.filePath("recipe.json").toStdString());
+    require(recipe.selections.at(1).patch_name=="Inlet" && recipe.selections.at(2).patch_name=="Outlet",
+            "renamed inlet/outlet must survive recipe serialization");
     require(recipe.sizing.local.size()==1 && recipe.sizing.local[0].size==1.2 &&
             recipe.selections[0].bc_type=="inflow" && recipe.selections[1].bc_type=="outflow" &&
             recipe.polyhedral.enabled && !recipe.boundary_layer, "recipe differs from form");

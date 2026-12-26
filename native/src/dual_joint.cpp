@@ -304,6 +304,30 @@ struct JointCavity {
       if (group.contains(c)) return &merged;
       return c == top ? &slab : &state[c];
     };
+    // A shell may still have many triangles after all its contacts on
+    // one side collapse to the same neighbour. Check the merged stencil
+    // and every adjacent cell losing two or more distinct neighbours.
+    if (!m.polygon_stacks.empty()) {
+      fv::DirectionRank rank;
+      std::map<int,std::set<int>> neighbours;
+      bool interior=true;
+      for (const auto& f:hull) {
+        if (f.neighbour<0) {interior=false;continue;}
+        rank.add(include(f.neighbour)->fv-merged.fv);
+        neighbours[f.neighbour].insert(f.owner);
+      }
+      if (interior && rank.rank<3) return false;
+      for (const auto& [c,links]:neighbours) if (links.size()>1) {
+        fv::DirectionRank span;
+        bool inside=true;
+        for (int j:m.cell_faces[c]) {
+          const int d=other(j,c);
+          if (d<0) {inside=false;break;}
+          span.add(include(d)->fv-include(c)->fv);
+        }
+        if (inside && span.rank<3) return false;
+      }
+    }
     int jumps = 0, back_jumps = 0;
     double merit = 0;
     bool deep = target >= 0 && angle(target) < severe;
@@ -569,7 +593,7 @@ struct JointCavity {
       if (!changed) break;
     }
   }
-  bool improve(int v, int target, const Contacts *refs = nullptr, int owner = -1, bool support = false) {
+  bool improve(int v, int target, const Contacts *refs = nullptr, int owner = -1, bool support = false, bool spacing = false) {
     if (locked[v]) return false;
     const auto &cells = touching[v];
     Ids faces, star;
@@ -614,6 +638,7 @@ struct JointCavity {
     const double peak = refs ? jump(owner, *refs).peak : 0.;
     double was = angle(target);
     const double old_skew = support ? st.skew(m, target) : 0.;
+    const double old_weight = spacing ? values(target).weight : 0.;
     auto refresh = [&](Vec3 x) {
       m.points[v] = x;
       for (int j : faces) {
@@ -671,6 +696,8 @@ struct JointCavity {
         if (!(jump(owner, *refs).peak < peak - .0001 && z.peak <= prior.peak && z.error < prior.error &&
               z.tail <= prior.tail))
           return false;
+      } else if (spacing) {
+        if (!(values(target).weight > old_weight+1.e-6)) return false;
       } else if (support) {
         if (!(st.skew(m, target) < std::min(lim.skewness_fail - .02, old_skew - .001))) return false;
       } else if (!(angle(target) > was + 1.e-6))
@@ -728,6 +755,16 @@ struct JointCavity {
               z.fv_skew > std::max(2.5, w.fv_skew) + 1.e-10 ||
               z.growth > std::max(2.5, w.growth) + 1.e-10 || (w.ratio >= .125 && z.ratio < .125))
             return false;
+        } else if (spacing) {
+          // Several free sites may share the required displacement. An
+          // intermediate proposal must reduce the existing shortfall and
+          // must not introduce a new one anywhere in the one-ring.
+          constexpr double eps=1.e-10;
+          if (!(z.weight>0 && z.weight+eps>=std::min(w.weight,lim.min_face_weight) &&
+                z.ratio+eps>=std::min(w.ratio,.125) &&
+                z.skew<=std::max(1.,w.skew)+eps && z.fv_skew<=std::max(2.5,w.fv_skew)+eps &&
+                z.native+eps>=std::min(warn,w.native) && z.mass+eps>=std::min(warn,w.mass) &&
+                z.cosine+eps>=std::min(warn,w.cosine) && z.growth<=std::max(2.5,w.growth)+eps)) return false;
         } else if (support) {
           if (!safe(w, z) || (w.ratio >= .125 && z.ratio < .125)) return false;
         } else if (mode == Mode::core) {
@@ -739,11 +776,17 @@ struct JointCavity {
           return false;
         loss += debt(z) - debt(w);
       }
-      return support || refs || mode == Mode::core || loss < -1.e-8;
+      return spacing || support || refs || mode == Mode::core || loss < -1.e-8;
     };
     const Vec3 axes[] = {{1, 0, 0}, {0, 1, 0}, {0, 0, 1}};
     std::vector<Vec3> dirs{Grad};
-    if (refs) {
+    if (spacing) {
+      // The cap normal is frozen. Start with its exact normal projection,
+      // then permit a tangential component for an oblique tetrahedron.
+      Vec3 inward=normal*(m.faces[target].owner==owner ? 1. : -1.);
+      dirs={inward, g[target].centroid-start};
+      for (const auto& axis:axes) for (double a:{-.5,.5}) dirs.push_back(inward+axis*a);
+    } else if (refs) {
       dirs.push_back(Grad * (-1.));
       for (auto d : axes) {
         dirs.push_back(d);
@@ -782,6 +825,25 @@ struct JointCavity {
   // miss its finite-volume support. Never move the layer, rim or skin.
   // Keep the same closed-star/volume, ratio, skew and angle guards as for
   // interior quality moves; only the objective is different.
+  int place_first_row(const Ids& seeds) {
+    for (int c=0;c<int(m.cells.size());++c)
+      for (int v:m.cells[c].nodes) if (!locked[v]) touching[v].push_back(c);
+    int moved=0;
+    for (int i:seeds) {
+      const auto& f=m.faces[i];
+      const int core=layer[f.owner]?f.neighbour:f.owner;
+      if (m.transition_cells.contains(core)) continue;
+      for (int pass=0;pass<3 && values(i).weight<lim.min_face_weight;++pass) {
+        int saved=moved;
+        for (int v:m.cells[core].nodes) {
+          if (values(i).weight>=lim.min_face_weight) break;
+          if (!locked[v] && improve(v,i,nullptr,core,false,true)) ++moved;
+        }
+        if (moved==saved) break;
+      }
+    }
+    return moved;
+  }
   int repair_support() {
     Ids bad;
     for (int i = 0; i < int(m.faces.size()); ++i) {
@@ -1663,6 +1725,20 @@ std::size_t restore_shared_lids(PolyMesh &mesh, int max_faces) {
   if (mesh.polygon_stacks.empty() || max_faces < 6) return 0;
   return JointCavity(mesh, max_faces, JointCavity::Mode::cap).share_remaining(true);
 }
+int place_first_row(PolyMesh& m,int max_faces) {
+  Ids seeds;
+  const double threshold=Criteria{}.min_face_weight;
+  auto mean=[&](int c){Vec3 x;for(int v:m.cells[c].nodes)x+=m.points[v];return x/m.cells[c].nodes.size();};
+  for (int i=0;i<int(m.faces.size());++i) {
+    const auto& f=m.faces[i];
+    if (f.neighbour<0 || f.nodes.size()!=3 || m.is_layer(f.owner)==m.is_layer(f.neighbour)) continue;
+    const auto g=face_geometry(m.points,f.nodes);
+    const double a=dot(g.normal,g.centroid-mean(f.owner)),b=dot(g.normal,mean(f.neighbour)-g.centroid);
+    if (a>0 && b>0 && std::min(a,b)<threshold*(a+b)) seeds.push_back(i);
+  }
+  return seeds.empty()?0:JointCavity(m,max_faces).place_first_row(seeds);
+}
+
 void improve_joint_core(PolyMesh &m, int max_faces, GradingStats &stats) {
   // Drop the old stencil before rebuilding it on the compacted addressing.
   const bool smooth = JointCavity(m, max_faces).run(stats);

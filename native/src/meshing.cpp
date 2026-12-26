@@ -401,7 +401,9 @@ static MeshResult generate_impl(const GeometryModel& model, const Recipe& recipe
       balance_patch_dual(mesh,sizes,*result.grading);
       improve_joint_core(mesh,recipe.polyhedral.max_faces,*result.grading);
       result.quality_merges+=result.grading->core_cancellations;
+      providers::capture(mesh,"before-planarity");
       improve_planarity(mesh);
+      providers::capture(mesh,"after-planarity");
       result.quality_merges += repair_pairs(mesh, recipe.polyhedral.max_faces);
       }
     }

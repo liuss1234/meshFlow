@@ -104,15 +104,17 @@ def report(folder,items,previous,require_foam=False):
     engine=load(folder/'engine.json'); rows=[];summary={};failures=[]
     logs=folder/'foam14'/'results.csv'
     external={}
+    missing=set()
     if require_foam or logs.exists():
         if logs.exists():
             with logs.open(encoding='utf8',newline='') as f:
                 for record in csv.DictReader(f):
                     k=record['model']+'/'+record['mode']
                     if k in external:raise ValueError('duplicate OpenFOAM receipt')
+                    if record['verdict']=='missing':missing.add(k)
                     external[k]=record['exit']=='0' and record['verdict']=='ok'
-        summary['foam14']={'checked':len(external),'passed':sum(external.values())}
-        if len(external)!=26:failures.append('incomplete OpenFOAM checks')
+        summary['foam14']={'checked':len(external)-len(missing),'passed':sum(external.values()),'missing':len(missing)}
+        if len(external)!=26 or missing:failures.append('incomplete OpenFOAM checks')
     for item in items:
         key=item['model']+'/'+item['mode'];d=folder/key
         r=dict(case=key,engine_sha256=engine['cli_sha256'],recipe_sha256=item['recipe_sha256'],model_sha256=item['model_sha256'])
@@ -122,7 +124,7 @@ def report(folder,items,previous,require_foam=False):
         except Exception as e:
             r.update(status='failed',audit='failed',error=str(e));failures.append(key)
         if 'foam14' in summary:
-            r['foam14']='ok' if external.get(key) else 'failed'
+            r['foam14']='ok' if external.get(key) else 'missing' if key in missing or key not in external else 'failed'
             if not external.get(key):failures.append(key+': OpenFOAM')
         if previous:
             try:

@@ -42,9 +42,10 @@ class MainWindow : public QMainWindow {
 
   bool loadMeshDirectory(const QString& directory, bool guided = false);
   bool loadGeometryFile(const QString& path);
-  // 从含多个封闭实体的 STEP/BREP 生成多区域案例：拆分实体、自动配对贴合面并运行配方。
+  // Interactive imports always pause at the editor. The programmatic shortcut requires a connected plan.
   bool importMultiRegion(const QString& path, const QString& output_parent,
-                         const QString& units = {});
+                         const QString& units = {}, bool preview = true,
+                         std::optional<meshflow::GeometryModel> loaded = std::nullopt);
   void runRecipeFile(const QString& recipe_path, const QString& output_directory, bool guided = false);
   bool showPatch(const QString& name);
   bool showSection(bool flat, int axis=0, std::optional<double> at_mm=std::nullopt);

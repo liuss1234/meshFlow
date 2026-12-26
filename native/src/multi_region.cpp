@@ -1,4 +1,6 @@
 #include "meshflow/multi_region.hpp"
+#include "meshflow/paths.hpp"
+#include <fstream>
 
 #include <algorithm>
 #include <cctype>
@@ -122,7 +124,10 @@ std::string geometry_format(const std::string& path) {
 
 }  // namespace
 
-MultiRegionPlan plan_multi_region(const std::vector<GeometryModel>& regions,
+std::vector<std::vector<int>> shared_face_keys(const std::vector<GeometryModel>& regions);
+
+static MultiRegionPlan make_plan(const std::vector<GeometryModel>& regions,
+                                  const std::vector<std::vector<int>>& keys,
                                   const std::vector<std::string>& names,
                                   const std::string& source_path,
                                   const std::string& units) {
@@ -188,7 +193,10 @@ MultiRegionPlan plan_multi_region(const std::vector<GeometryModel>& regions,
           candidates.erase(std::unique(candidates.begin(), candidates.end()), candidates.end());
           for (int index : candidates) {
             const FaceRecord& face_b = regions[b].faces[static_cast<std::size_t>(index)];
-            if (used_b.contains(face_b.id) || !faces_match(face_a, face_b, tolerance)) continue;
+            if (used_b.contains(face_b.id)) continue;
+            if (!keys.empty()) {
+              if (keys[a].at(face_a.id)!=-keys[b].at(face_b.id)) continue;
+            } else if (!faces_match(face_a,face_b,tolerance)) continue;
             const Vec3 delta{face_a.centroid.x - face_b.centroid.x,
                              face_a.centroid.y - face_b.centroid.y,
                              face_a.centroid.z - face_b.centroid.z};
@@ -282,7 +290,55 @@ MultiRegionPlan plan_multi_region(const std::vector<GeometryModel>& regions,
               {"units", units},
               {"regions", region_entries},
               {"interfaces", interface_entries}};
+  std::set<std::string> reached{plan.region_names.front()};
+  for (size_t n=1;n<regions.size();++n) for (const auto& pair:plan.interfaces) {
+    if (reached.contains(pair.region_a)) reached.insert(pair.region_b);
+    if (reached.contains(pair.region_b)) reached.insert(pair.region_a);
+  }
+  plan.connected=reached.size()==regions.size();
+  json contacts={{"connected",plan.connected},{"units",units},{"regions",plan.region_names},
+    {"method",keys.empty()?"whole-face":"occt-general-fuse"},{"interfaces",json::array()}};
+  for (const auto& pair:plan.interfaces)
+    contacts["interfaces"].push_back({{"a",pair.region_a},{"b",pair.region_b},{"area",pair.area},
+      {"faces_a",pair.faces_a},{"faces_b",pair.faces_b}});
+  for (const auto& region:region_entries) for (const auto& sel:region["selections"])
+    if (sel["bc_type"]=="wall") contacts["unmatched_walls"][region["name"].get<std::string>()]=sel["selector"]["face_ids"];
+  plan.contacts_json=contacts.dump(2);
   plan.recipe_json = recipe.dump(2);
+  return plan;
+}
+
+MultiRegionPlan plan_multi_region(const std::vector<GeometryModel>& regions,
+    const std::vector<std::string>& names,const std::string& source,const std::string& units) {
+  return make_plan(regions,{},names,source,units);
+}
+
+MultiRegionPlan prepare_multi_region(const GeometryModel& input,
+    const std::filesystem::path& destination,const std::string& units) {
+  const auto path=destination/"partition.brep";
+  if (std::filesystem::exists(path) || std::filesystem::exists(destination/"contacts.json"))
+    throw std::invalid_argument("use a fresh contact preview directory");
+  std::filesystem::create_directories(destination);
+  const auto draft=destination/"contact-candidates.json";
+  if (std::filesystem::exists(draft)) throw std::invalid_argument("use a fresh contact preview directory");
+  const auto evidence=planar_contact_preview(input);
+  if (!(std::ofstream(draft,std::ios::binary)<<evidence<<'\n')) throw std::runtime_error("cannot write contact preview");
+  auto partition=partition_solid_contacts(input);
+  if (!partition.write_brep(path)) throw std::runtime_error("cannot write partition BREP");
+  // Check actual serialized ordering and shared topology before committing IDs.
+  const auto before=split_solid_models(partition);
+  auto regions=split_solid_models(load_geometry(path,units));
+  const auto keys=shared_face_keys(regions);
+  if (before.size()!=regions.size() || keys!=shared_face_keys(before))
+    throw std::runtime_error("分割 BREP 回读后区域或共面拓扑不一致");
+  auto plan=make_plan(regions,keys,{},utf8(std::filesystem::absolute(path)),units);
+  auto report=json::parse(plan.contacts_json);
+  report["source"]=input.source;
+  report["source_faces"]=input.faces.size();
+  report["partition_faces"]=partition.faces.size();
+  plan.contacts_json=report.dump(2);
+  std::ofstream out(destination/"contacts.json",std::ios::binary);
+  if (!(out<<plan.contacts_json<<'\n')) throw std::runtime_error("cannot write contacts.json");
   return plan;
 }
 

@@ -109,7 +109,7 @@ else()
   target_sources(meshflow_core PRIVATE src/no_gmsh.cpp)
 endif()
 target_link_libraries(meshflow_core PUBLIC
-  TKernel TKMath TKG2d TKG3d TKGeomBase TKBRep TKGeomAlgo TKTopAlgo TKPrim TKMesh
+  TKernel TKMath TKG2d TKG3d TKGeomBase TKBRep TKGeomAlgo TKTopAlgo TKPrim TKMesh TKBO
   TKCDF TKLCAF TKCAF TKVCAF TKXSBase TKDESTEP TKXCAF
   ${MESHFLOW_CGNS_LIBRARY}
 )
@@ -127,6 +127,7 @@ if(MESHFLOW_BUILD_GUI)
   add_library(meshflow_widgets STATIC
     src/gui/MainWindow.cpp src/gui/MainWindow.hpp
     src/gui/Workflow.cpp src/gui/Workflow.hpp
+    src/gui/RegionPreview.cpp src/gui/RegionPreview.hpp
     src/gui/Icons.cpp src/gui/Icons.hpp
     src/gui/Viewport.cpp src/gui/Viewport.hpp
     src/gui/Section.cpp src/gui/Section.hpp)

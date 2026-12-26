@@ -1,10 +1,29 @@
 #pragma once
 #include "meshflow/polymesh.hpp"
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <limits>
 
 namespace meshflow::fv {
+// Rows of a least-squares gradient are neighbour directions, not faces.
+// Re-orthogonalize normalized rows (modified Gram-Schmidt, two passes):
+// triangulating a contact cannot add a new independent sample.
+struct DirectionRank {
+  std::array<Vec3,3> q{};
+  int rank=0;
+  void add(Vec3 v) {
+    if (rank==3) return;
+    const double length=norm(v);
+    if (!(length>0.) || !std::isfinite(length)) return;
+    v=v/length;
+    for (int pass=0;pass<2;++pass)
+      for (int j=0;j<rank;++j) v=v-q[j]*dot(v,q[j]);
+    const double residual=norm(v);
+    if (residual>1.e-10) q[rank++]=v/residual;
+  }
+};
+
 // Projected first moment of a polygon, about a local origin. The signed
 // projection keeps concave portions subtractive, including on warped faces.
 inline Vec3 area_center(const PolyMesh& m, const std::vector<int>& ring, const FaceGeometry& g) {

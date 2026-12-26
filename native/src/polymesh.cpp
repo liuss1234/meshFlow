@@ -566,8 +566,50 @@ static void trace_polygon(PolyMesh& m,int wall) {
   m.polygon_stacks.emplace(wall,std::move(stack));
 }
 
-void build_cells(PolyMesh& mesh) {
+void rebuild_layer_columns(PolyMesh& mesh) {
   mesh.polygon_stacks.clear();mesh.polygon_layer_cells.clear();
+  if (!mesh.layer_depths.empty()) {
+    std::size_t found=0;
+    for (const auto& p:mesh.patches) {
+      const auto it=mesh.layer_depths.lower_bound(p.start);
+      if (it==mesh.layer_depths.end() || it->first>=p.start+p.count) continue;
+      bool any=false;
+      for (int f=p.start;f<p.start+p.count;++f) {
+        if (mesh.faces.at(f).nodes.size()>=5 && mesh.layer_depths.contains(f)) {
+          if (mesh.layer_depths.at(f)!=mesh.requested_layers || mesh.requested_layers<2)
+            throw std::runtime_error("多边形壁面只能由完整列合并");
+          trace_polygon(mesh,f);
+        }
+        const bool prism=mesh.is_layer(mesh.faces.at(f).owner);
+        any|=prism;
+        if (p.type!="wall" || !mesh.layer_depths.contains(f) || (mesh.layer_depths.at(f)>0)!=prism)
+          throw std::runtime_error("meshflowLayers 壁面计划不完整或与网格不匹配："+p.name);
+        ++found;
+      }
+      if (!any) throw std::runtime_error("meshflowLayers 计划完全无棱柱："+p.name);
+    }
+    if (found!=mesh.layer_depths.size()) throw std::runtime_error("meshflowLayers 引用未知壁面");
+    // A contact cannot end on a column visited later in patch order.
+    for(const auto& [wall,stack]:mesh.polygon_stacks) for(int j:stack.caps) {
+      const auto& f=mesh.faces[j];
+      if(mesh.is_layer(f.owner==stack.cells.back()?f.neighbour:f.owner))
+        throw std::runtime_error("多边形层顶未连接核心");
+    }
+    for (int id:mesh.transition_cells) {
+      const auto& type=mesh.cells.at(id).type;
+      bool on_cap=false, on_rim=false;
+      for (int i:mesh.cell_faces[id]) {
+        const auto& f=mesh.faces[i];const int other=f.owner==id?f.neighbour:f.owner;
+        if (other>=0 && f.nodes.size()==3 && mesh.cells[other].type=="prism") on_cap=true;
+        if (other<0 && mesh.layer_depths.contains(i) && mesh.layer_depths.at(i)==0) on_rim=true;
+      }
+      if (!((on_cap || on_rim) && (type=="tet" || type=="pyramid" || (on_rim && type=="polyhedron"))))
+        throw std::runtime_error("meshflowLayers 过渡单元与网格不匹配");
+    }
+  }
+}
+
+void build_cells(PolyMesh& mesh) {
   int cell_count = 0;
   for (const Face& face : mesh.faces) {
     if (face.owner<0 || face.neighbour< -1 || face.neighbour==face.owner ||
@@ -617,45 +659,7 @@ void build_cells(PolyMesh& mesh) {
     mesh.cells[cell].type = infer_cell_type(sizes);
   }
 
-  if (!mesh.layer_depths.empty()) {
-    std::size_t found=0;
-    for (const auto& p:mesh.patches) {
-      const auto it=mesh.layer_depths.lower_bound(p.start);
-      if (it==mesh.layer_depths.end() || it->first>=p.start+p.count) continue;
-      bool any=false;
-      for (int f=p.start;f<p.start+p.count;++f) {
-        if (mesh.faces.at(f).nodes.size()>=5 && mesh.layer_depths.contains(f)) {
-          if (mesh.layer_depths.at(f)!=mesh.requested_layers || mesh.requested_layers<2)
-            throw std::runtime_error("多边形壁面只能由完整列合并");
-          trace_polygon(mesh,f);
-        }
-        const bool prism=mesh.is_layer(mesh.faces.at(f).owner);
-        any|=prism;
-        if (p.type!="wall" || !mesh.layer_depths.contains(f) || (mesh.layer_depths.at(f)>0)!=prism)
-          throw std::runtime_error("meshflowLayers 壁面计划不完整或与网格不匹配："+p.name);
-        ++found;
-      }
-      if (!any) throw std::runtime_error("meshflowLayers 计划完全无棱柱："+p.name);
-    }
-    if (found!=mesh.layer_depths.size()) throw std::runtime_error("meshflowLayers 引用未知壁面");
-    // A contact cannot end on a column visited later in patch order.
-    for(const auto& [wall,stack]:mesh.polygon_stacks) for(int j:stack.caps) {
-      const auto& f=mesh.faces[j];
-      if(mesh.is_layer(f.owner==stack.cells.back()?f.neighbour:f.owner))
-        throw std::runtime_error("多边形层顶未连接核心");
-    }
-    for (int id:mesh.transition_cells) {
-      const auto& type=mesh.cells.at(id).type;
-      bool on_cap=false, on_rim=false;
-      for (int i:mesh.cell_faces[id]) {
-        const auto& f=mesh.faces[i];const int other=f.owner==id?f.neighbour:f.owner;
-        if (other>=0 && f.nodes.size()==3 && mesh.cells[other].type=="prism") on_cap=true;
-        if (other<0 && mesh.layer_depths.contains(i) && mesh.layer_depths.at(i)==0) on_rim=true;
-      }
-      if (!((on_cap || on_rim) && (type=="tet" || type=="pyramid" || (on_rim && type=="polyhedron"))))
-        throw std::runtime_error("meshflowLayers 过渡单元与网格不匹配");
-    }
-  }
+  rebuild_layer_columns(mesh);
 
   // 由 patches 重建边界查找表，使读回的网格也能参与多区域重置名与导出。
   for (const Patch& patch : mesh.patches) {

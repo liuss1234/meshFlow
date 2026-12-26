@@ -13,6 +13,8 @@ namespace meshflow {
 
 struct RunResult {
   bool ok = false;
+  bool exports_complete = true;
+  std::string product_status = "not_evaluated";
   std::string job_id;
   std::string units = "m";
   std::filesystem::path output;

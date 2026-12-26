@@ -7,6 +7,8 @@
 #include <QLabel>
 #include <QRegularExpression>
 #include "MainWindow.hpp"
+#include "RegionPreview.hpp"
+#include <QSaveFile>
 #include "GeometryHints.hpp"
 
 #include <QAction>
@@ -384,7 +386,7 @@ void MainWindow::buildUi() {
   run_action_ = new QAction(toolIcon(Tool::Recipe), "运行配方", this);
   multi_action_ = new QAction(toolIcon(Tool::Recipe), "多区域网格", this);
   multi_action_->setObjectName("multiRegionImportAction");
-  multi_action_->setToolTip("导入含多个封闭实体的 STEP/BREP，自动配对贴合面并生成多区域网格");
+  multi_action_->setToolTip("导入 STEP/BREP 多实体，先预览公共面和区域设置，确认后再生成");
   quality_action_ = new QAction(toolIcon(Tool::Check), "质量检查", this);
   diagnose_action_ = new QAction(toolIcon(Tool::Check), "表面诊断", this);
   diagnose_action_->setObjectName("surfaceDiagnose");
@@ -1653,7 +1655,7 @@ void MainWindow::displayMesh(meshflow::PolyMesh mesh, const fs::path& path, bool
   side_->setCurrentIndex(guided ? 0 : 1);
   bottom_tabs_->setCurrentWidget(log_);
   const QString message = zones_.empty() ? "网格已载入" :
-      QString("共 %1 个网格区。上方切换显示；检查和 VTK 仅当前区，CGNS 导出全部区。").arg(zones_.size());
+      QString("共 %1 个网格区。上方切换显示；检查与 CGNS 导出覆盖全部区，VTK 仅当前区。").arg(zones_.size());
   setBusy(false, message);
   if (!zones_.empty()) appendLog(message);
   if (guided && prism_count_) display_mode_->button(FlatSection)->click();
@@ -1701,7 +1703,8 @@ bool MainWindow::loadMeshDirectory(const QString& directory, bool guided) {
 bool MainWindow::loadGeometryFile(const QString& path) { return importRegion(path,0,{}); }
 
 bool MainWindow::importMultiRegion(const QString& path, const QString& output_parent,
-                                   const QString& units) {
+                                   const QString& units, bool preview,
+                                   std::optional<meshflow::GeometryModel> loaded) {
   if (running_ || path.isEmpty() || output_parent.isEmpty()) return false;
   QDir directory(output_parent);
   if (!directory.exists()) {
@@ -1719,49 +1722,39 @@ bool MainWindow::importMultiRegion(const QString& path, const QString& output_pa
   const QString output_directory = output.path();
   output.setAutoRemove(false);
   browse_directory_ = QFileInfo(file).absolutePath();
-  background("正在导入多区域并自动配对交界面…", [this, file, selected_units, output_directory] {
-    const fs::path file_path = nativePath(file);
-    const fs::path case_path = nativePath(output_directory);
-    auto model = meshflow::load_geometry(file_path, selected_units);
-    if (model.solids.size() < 2)
-      throw std::runtime_error("多区域导入需要至少两个封闭实体/区域");
-    auto regions = meshflow::split_solid_models(model);
-    if (regions.size() < 2)
-      throw std::runtime_error("无法把几何拆分为多个区域");
-    std::vector<std::string> names;
-    for (std::size_t index = 0; index < regions.size(); ++index)
-      names.push_back("region_" + std::to_string(index + 1));
-    auto plan = meshflow::plan_multi_region(regions, names, meshflow::utf8(file_path),
-                                            selected_units);
-    const fs::path recipe_path = case_path / "workflow.json";
-    {
-      std::ofstream stream(recipe_path, std::ios::binary);
-      if (!stream) throw std::runtime_error("无法写入多区域配方");
-      stream << plan.recipe_json;
+  appendLog("公共面诊断目录：" + output_directory);
+  background("正在检查区域接触与剩余壁面…",
+             [this,file,selected_units,output_directory,preview,loaded=std::move(loaded)]() mutable {
+    auto model = loaded && loaded->shape ? std::move(*loaded)
+                                         : meshflow::load_geometry(nativePath(file),selected_units);
+    if (model.solids.size()<2) throw std::runtime_error("多区域导入需要至少两个封闭流体实体");
+    const auto directory = nativePath(output_directory);
+    meshflow::MultiRegionPlan plan;
+    QString blocked;
+    try {
+      plan = meshflow::prepare_multi_region(model,directory,selected_units);
+    } catch (const std::exception& e) {
+      if (!preview) throw;
+      blocked = QString::fromUtf8(e.what());
+      QFile evidence(output_directory + "/contact-candidates.json");
+      if (evidence.open(QFile::ReadOnly)) blocked += "\n" + QString::fromUtf8(evidence.readAll());
     }
-    auto result = meshflow::run_recipe(recipe_path, case_path);
-    return [this, plan = std::move(plan), case_path, result = std::move(result)]() mutable {
-      appendLog(QString("多区域：%1 个区域，自动配对 %2 个交界面")
-                    .arg(plan.region_names.size())
-                    .arg(plan.interfaces.size()));
-      QStringList region_list;
-      for (const auto& name : plan.region_names) region_list << q(name);
-      appendLog("区域：" + region_list.join(" / "));
-      for (const auto& item : plan.interfaces) {
-        appendLog(QString("交界面 %1：%2 ↔ %3 · %4 对贴合面 · 面积 %5")
-                      .arg(q(item.name), q(item.region_a), q(item.region_b))
-                      .arg(item.faces_a.size())
-                      .arg(item.area, 0, 'g', 6));
-      }
-      if (plan.interfaces.empty()) appendLog("警告：未发现几何重合的贴合面，未生成交界面。");
-      const fs::path zones = case_path / "regions";
-      const fs::path mesh_source = fs::is_regular_file(zones / "meshflow-zones.json")
-                                       ? zones
-                                       : first_region_mesh(case_path);
-      if (!loadMeshDirectory(q(meshflow::utf8(mesh_source)), false))
-        throw std::runtime_error("多区域网格已生成，但无法加载网格区");
-      appendLog(QString("多区域网格完成：%1 单元 / %2 面，质量状态 %3")
-                    .arg(result.cells).arg(result.faces).arg(q(result.quality.status)));
+    auto surface = preview ? regionPreviewMesh(model) : ViewportContent{};
+    return [this,preview,plan=std::move(plan),surface=std::move(surface),blocked,output_directory]() mutable {
+      if (!blocked.isEmpty()) appendLog("未通过接触分割："+blocked.section('\n',0,0));
+      else appendLog(QString("已识别 %1 个区域 / %2 组公共面。尚未生成网格。")
+                       .arg(plan.region_names.size()).arg(plan.interfaces.size()));
+      if (!preview && !plan.connected) throw std::runtime_error("区域不连通，需人工确认是否隔离");
+      const auto choice = preview ? editRegionPlan(this,plan,std::move(surface),blocked)
+                                  : RegionChoice{plan.recipe_json,true};
+      if (choice.recipe.empty()) return;
+      const QString recipe = output_directory + "/workflow.json";
+      QSaveFile output(recipe);
+      if (!output.open(QIODevice::WriteOnly) ||
+          output.write(choice.recipe.data(),choice.recipe.size())!=static_cast<qint64>(choice.recipe.size()) ||
+          !output.commit()) throw std::runtime_error("无法保存多区域配方");
+      appendLog("多区域配方已保存："+recipe);
+      if (choice.generate) runRecipeFile(recipe,output_directory);
     };
   });
   return true;
@@ -1900,11 +1893,11 @@ bool MainWindow::importRegion(const QString& path,int solid,const std::vector<in
         dialog.setObjectName("regionPicker");
         auto* layout=new QVBoxLayout(&dialog);
         layout->addWidget(new QLabel(QString("检测到 %1 个封闭实体。可将其作为多区域自动配对，或仅导入单个流体区。").arg(model.solids.size())));
-        auto* multi=new QCheckBox("多区域：全部实体，自动配对贴合面交界面并生成");
+        auto* multi=new QCheckBox("多区域：导入全部实体，预览并选择参与的区域");
         multi->setObjectName("multiRegionImport");
         multi->setChecked(true);
         layout->addWidget(multi);
-        auto* multi_note=new QLabel("按几何贴合的 CAD 面自动配对交界面（fixed + auto），输出多区域网格区。");
+        auto* multi_note=new QLabel("先分割公共面并核对剩余壁面，可调整区域名、转静类型、尺寸及边界层。");
         multi_note->setObjectName("multiRegionNote");
         multi_note->setWordWrap(true);
         layout->addWidget(multi_note);
@@ -1954,7 +1947,7 @@ bool MainWindow::importRegion(const QString& path,int solid,const std::vector<in
           custom->setEnabled(!multi_selected);
           faces->setEnabled(!multi_selected);
           buttons->button(QDialogButtonBox::Ok)->setText(
-              multi_selected ? "导入并生成多区域网格" : "导入所选区域");
+              multi_selected ? "预览区域和接口" : "导入所选区域");
         };
         connect(multi,&QCheckBox::toggled,&dialog,[&](bool){ update(); refresh_mode(); });
         refresh_mode();
@@ -1964,7 +1957,11 @@ bool MainWindow::importRegion(const QString& path,int solid,const std::vector<in
           const QString parent=QFileDialog::getExistingDirectory(
               this,"选择多区域输出父目录",QFileInfo(source).absolutePath());
           if (parent.isEmpty()) return;
-          QTimer::singleShot(0,this,[this,source,parent]{ importMultiRegion(source,parent); });
+          if (!model.shape && !cache_brep_path.isEmpty()) model.attach_brep_shape(nativePath(cache_brep_path));
+          QTimer::singleShot(0,this,[this,source,parent,model=std::move(model)]() mutable {
+            const QString units=q(model.unit_name);
+            importMultiRegion(source,parent,units,true,std::move(model));
+          });
           return;
         }
         std::vector<int> ids;
@@ -2085,10 +2082,12 @@ void MainWindow::runRecipeFile(const QString& recipe_path, const QString& output
   appendLog(QString("运行配方：%1 → %2").arg(recipe_path, output_directory));
   background("正在后台生成体网格…", [this, recipe, output, guided] {
     auto result = meshflow::run_recipe(recipe, output);
-    auto directory = result.polymesh.empty() ? first_region_mesh(output) : result.polymesh;
+    auto directory = fs::is_regular_file(output/"regions"/"meshflow-zones.json")
+        ? output/"regions" : result.polymesh.empty() ? first_region_mesh(output) : result.polymesh;
     return [this, result = std::move(result), directory, output, guided] {
       appendLog(QString("完成：%1 单元 / %2 面，质量状态 %3")
                     .arg(result.cells).arg(result.faces).arg(q(result.quality.status)));
+      appendLog("成品检查：" + q(result.product_status) + (result.exports_complete ? " · 请求的导出已完成" : " · 导出不完整，不可交付"));
       for (const auto& warning : result.warnings) appendLog("警告：" + q(warning));
       if (directory.empty()) throw std::runtime_error("未找到可显示的 polyMesh 目录。");
       if (loadMeshDirectory(q(meshflow::utf8(directory)), guided)) {
@@ -2106,22 +2105,28 @@ void MainWindow::onCheckQuality() {
   if (running_ || !current_mesh_) return;
   const auto& directory = current_mesh_directory_;
   try {
-    const meshflow::CheckReport report = meshflow::check_mesh(*current_mesh_);
-    workflow_->checked(report.pass, report.metrics.max_non_orthogonality,
-                       report.metrics.max_skewness, report.metrics.negative_volumes,report.status=="warning");
+    const auto report = meshflow::product_report(*current_mesh_,meshflow::check_mesh(*current_mesh_));
+    auto worst = report.metrics;
+    bool pass = report.pass, warning = report.status=="warning";
     appendLog(q(report.format_text()));
-    displayQualityReport(report, q(meshflow::utf8(directory)));
-    if (bottom_tabs_ != nullptr) {
-      bottom_tabs_->setCurrentWidget(quality_tree_);
+    for (const auto& [name,dir]: zones_) {
+      if (dir==directory) { appendLog(q(name)+" · "+q(report.status)); continue; }
+      auto other = loadZone(dir);
+      auto part = meshflow::product_report(other,meshflow::check_mesh(other));
+      pass &= part.pass;
+      warning |= part.status=="warning";
+      worst.max_non_orthogonality = std::max(worst.max_non_orthogonality,part.metrics.max_non_orthogonality);
+      worst.max_skewness = std::max(worst.max_skewness,part.metrics.max_skewness);
+      worst.negative_volumes += part.metrics.negative_volumes;
+      appendLog(q(name)+" · "+q(part.status)+"\n"+q(part.format_text()));
     }
-    if (report.pass) {
-      statusBar()->showMessage("质量检查完成：全部硬阈值通过", 8000);
-    } else {
-      statusBar()->showMessage(
-          QString("质量检查完成：%1 个判据，详见“质量报告”")
-              .arg(static_cast<int>(report.violations.size())),
-          10000);
-    }
+    workflow_->checked(pass,worst.max_non_orthogonality,worst.max_skewness,worst.negative_volumes,warning);
+    displayQualityReport(report,q(meshflow::utf8(directory)));
+    if (bottom_tabs_) bottom_tabs_->setCurrentWidget(quality_tree_);
+    QString summary=QString("成品检查 %1 区：%2。面板为当前区，逐区结果见日志。")
+        .arg(zones_.empty()?1:zones_.size()).arg(!pass?"失败":warning?"有警告":"通过");
+    appendLog(summary);
+    statusBar()->showMessage(summary,10000);
   } catch (const std::exception& error) {
     QMessageBox::warning(this, "质量检查失败", QString::fromUtf8(error.what()));
   }
@@ -2363,12 +2368,20 @@ void MainWindow::renameSelectedFaces() {
     input = QInputDialog::getText(
         this, "批量重命名 CAD 面",
         QString("已选 %1 个面\n请输入名称前缀（将命名为 前缀_1、前缀_2…）：").arg(groups.size()),
-        QLineEdit::Normal, "面", &ok);
+        QLineEdit::Normal, "wall", &ok);
   }
   if (!ok) return;
   input = input.trimmed();
   if (input.isEmpty()) return;
 
+  auto valid_patch=[](const QString& s) {
+    return QRegularExpression("^[A-Za-z_][A-Za-z0-9_.-]{0,31}$").match(s).hasMatch();
+  };
+  const auto last=groups.size()==1 ? input : QString("%1_%2").arg(input).arg(groups.size());
+  if (!valid_patch(last)) {
+    QMessageBox::warning(this,"边界名称","为保留 CGNS / QFlux 边界名，请使用英文字母或下划线开头的字母、数字、点、横线、下划线，含编号最多 32 字符。");
+    return;
+  }
   QString summary;
   std::vector<std::pair<int, QString>> renames;
   renames.reserve(groups.size());

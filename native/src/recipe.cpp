@@ -124,6 +124,13 @@ Selection parse_selection(const json& object, const std::string& where) {
     throw std::runtime_error(context(where, "missing selection name"));
   }
   selection.name = as_string(field(object, "name"), where + ".name");
+  if (has_value(object, "patch_name")) {
+    selection.patch_name = as_string(field(object, "patch_name"), where + ".patch_name");
+    const auto& s = selection.patch_name;
+    if (s.empty() || s.size()>32 || s.find_first_not_of("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_.-")!=std::string::npos ||
+        std::string("0123456789.-").find(s.front())!=std::string::npos)
+      throw std::invalid_argument(where+".patch_name: use a portable CGNS name [A-Za-z_][A-Za-z0-9_.-]{0,31}");
+  }
   if (has_value(object, "selector")) {
     selection.selector = parse_selector(field(object, "selector"), where + ".selector");
   }

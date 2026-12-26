@@ -1,4 +1,5 @@
 #pragma once
+#include <map>
 
 #include <QWidget>
 #include <array>
@@ -113,6 +114,7 @@ class Workflow : public QWidget {
   bool closed_ = false;
   bool passed_ = false;
   meshflow::GeometryModel layer_model_;
+  std::map<int,QString> patch_names_;
   meshflow::TessellatedGeometry layer_surface_;
   bool curved_walls_=false;
   int solids_ = 0;

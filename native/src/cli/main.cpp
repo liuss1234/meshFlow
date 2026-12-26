@@ -1,7 +1,6 @@
 #include "meshflow/paths.hpp"
 #include "meshflow/parallel.hpp"
 #include "meshflow/providers.hpp"
-#include "../fv_stencil.hpp"
 #include <nlohmann/json.hpp>
 #include <Standard_Failure.hxx>
 #include <algorithm>
@@ -18,6 +17,7 @@
 #include "meshflow/checks.hpp"
 #include "meshflow/export.hpp"
 #include "meshflow/geometry.hpp"
+#include "meshflow/multi_region.hpp"
 #include "meshflow/mesh.hpp"
 #include "meshflow/meshing.hpp"
 #include "meshflow/polymesh.hpp"
@@ -29,14 +29,15 @@ namespace {
 void usage() {
   std::cout << "meshflow native\n"
                "  meshflow providers\n"
+               "  meshflow plan-regions <STEP/BREP> <new-directory> [mm|m]\n"
                "  meshflow inspect <polyMesh 目录 | STEP/BREP 文件>\n"
-               "  meshflow check   <polyMesh 目录>\n"
+               "  meshflow check   <polyMesh 目录> [--product]\n"
                "  meshflow quality <polyMesh 目录> [--criteria 阈值.json] [--json 报告.json] [--product] [--threads N]\n"
                "  meshflow export  <polyMesh 目录> <输出.cgns> [--mode qflux|poly|compat]\n"
                "  meshflow export-zones <输出.cgns> <区名> <polyMesh 目录> [<区名> <polyMesh 目录> ...]\n"
                "  meshflow match-size <polyMesh> <contacts.tsv> <new-polyMesh> <max-faces>\n"
                "  meshflow vtk     <polyMesh 目录> <输出.vtk>\n"
-               "  meshflow run     <recipe.json> <输出目录> [--port-front FILE] [--trace-stages DIR] [--no-optional-repair] [--threads N]\n"
+               "  meshflow run     <recipe.json> <输出目录> [--port-front FILE] [--trace-stages DIR] [--no-optional-repair] [--product] [--threads N]\n"
                "  meshflow mesh    <STEP/BREP> <输出目录> [网格尺寸] [单位] [--threads N]\n";
 }
 
@@ -100,10 +101,13 @@ int command_inspect(const std::filesystem::path& path) {
   return EXIT_SUCCESS;
 }
 
-int command_check(const std::filesystem::path& directory) {
+int command_check(const std::filesystem::path& directory, bool product) {
   meshflow::PolyMesh mesh = meshflow::read_polymesh(directory);
   meshflow::build_cells(mesh);
-  const auto r=meshflow::check_mesh(mesh);
+  const auto base=meshflow::check_mesh(mesh);
+  const auto strict=meshflow::product_report(mesh,base);
+  const auto& r=product?strict:base;
+  std::cout << "product_status " << strict.status << '\n';
   std::cout << "cells " << mesh.cells.size() << '\n'
             << "volume " << r.metrics.total_volume << '\n'
             << "min_cell_volume " << r.metrics.min_cell_volume << '\n'
@@ -136,29 +140,15 @@ int command_quality(const std::filesystem::path& directory,
     }
   }
 
-  const meshflow::CheckReport report = meshflow::check_mesh(mesh, criteria);
-  std::cout << report.format_text();
-  // Keep the historical cell-vertex checks intact. A clipped boundary also
-  // needs the FV face-support test, which is not an internal-face angle.
-  const meshflow::fv::Stencil stencil(mesh);
-  nlohmann::json extra;
-  bool skew_ok=true;
-  for(bool boundary:{false,true}){
-    double worst=0;int id=-1,count=0,invalid=0;
-    for(int i=0;i<int(mesh.faces.size());++i){
-      if((mesh.faces[i].neighbour<0)!=boundary)continue;
-      const auto v=stencil.skew(mesh,i);
-      if(!std::isfinite(v)){++invalid;continue;}
-      if(v>criteria.skewness_fail)++count;
-      if(v>worst){worst=v;id=i;}
-    }
-    const auto label=boundary?"boundary":"internal";
-    extra[label]={{"maximum",worst},{"worst_face",id},{"over_limit",count},{"invalid",invalid}};
-    std::cout<<"fv_"<<label<<"_skew_over_limit "<<count<<" undefined "<<invalid<<'\n';
-    skew_ok &= !count && !invalid;
+  const auto native=meshflow::check_mesh(mesh,criteria);
+  const auto strict=meshflow::product_report(mesh,native);
+  const auto& report=product?strict:native;
+  std::cout << report.format_text() << "product_status " << strict.status << '\n';
+  const auto extra=nlohmann::json::parse(strict.fv_diagnostics);
+  for (const char* label:{"internal","boundary"}) {
+    const auto& item=extra.at("fv_skew").at(label);
+    std::cout<<"fv_"<<label<<"_skew_over_limit "<<item.at("over_limit")<<" undefined "<<item.at("invalid")<<'\n';
   }
-  extra["threshold"]=criteria.skewness_fail;extra["pass"]=skew_ok;
-  extra["external_verdict"]="not_evaluated";
   if (!report_path.empty()) {
     std::ofstream stream(report_path, std::ios::binary);
     if (!stream) {
@@ -166,11 +156,12 @@ int command_quality(const std::filesystem::path& directory,
       return EXIT_FAILURE;
     }
     auto payload=nlohmann::json::parse(report.to_json());
-    payload["fv_skew"]=extra;
-    if(product&&!skew_ok){payload["pass"]=false;payload["status"]="failed";}
+    payload.update(extra);
+    payload["native_status"]=native.status;
+    payload["product_status"]=strict.status;
     stream << payload.dump(2) << '\n';
   }
-  return report.pass && (!product||skew_ok) ? EXIT_SUCCESS : EXIT_FAILURE;
+  return report.pass ? EXIT_SUCCESS : EXIT_FAILURE;
 }
 
 int command_export(const std::filesystem::path& directory, const std::filesystem::path& output,
@@ -199,7 +190,7 @@ int thread_argument(const std::vector<std::string>& args, int& index, int previo
   return count;
 }
 
-int command_run(const std::filesystem::path& recipe_path, const std::filesystem::path& output, int threads) {
+int command_run(const std::filesystem::path& recipe_path, const std::filesystem::path& output, int threads, bool product) {
   try {
     const meshflow::RunResult result = meshflow::run_recipe(recipe_path, output, threads);
     std::cout << "job " << result.job_id << '\n';
@@ -211,7 +202,8 @@ int command_run(const std::filesystem::path& recipe_path, const std::filesystem:
       std::cout << "warning " << warning << '\n';
     }
     std::cout << "output " << meshflow::utf8(output) << '\n';
-    return result.ok && result.quality.pass ? EXIT_SUCCESS : EXIT_FAILURE;
+    std::cout << "product_status " << result.product_status << "\nexports_complete " << result.exports_complete << '\n';
+    return result.ok && (!product || result.product_status=="ok" || result.product_status=="warning") ? EXIT_SUCCESS : EXIT_FAILURE;
   } catch (const std::exception& error) {
     std::cerr << "run failed: " << error.what() << '\n';
     return EXIT_FAILURE;
@@ -269,11 +261,24 @@ int main(int argc, char** args) try {
   }
   const std::string command = argv[1];
   const std::filesystem::path path(args[2]);
+  if (command=="plan-regions") {
+    if (argc!=4 && argc!=5) throw std::invalid_argument("plan-regions requires STEP/BREP and output directory");
+    const std::filesystem::path out(args[3]);
+    if (std::filesystem::exists(out)) throw std::invalid_argument("use a new output directory");
+    const std::string units=argc==5?argv[4]:"mm";
+    const auto plan=meshflow::prepare_multi_region(meshflow::load_geometry(path,units),out,units);
+    std::cout<<plan.contacts_json<<'\n';
+    const auto recipe=out/(plan.connected?"workflow.json":"disconnected.draft.json");
+    if (!(std::ofstream(recipe,std::ios::binary)<<plan.recipe_json)) throw std::runtime_error("cannot write region recipe");
+    if (!plan.connected) std::cerr<<"Unconnected volumes: inspect unmatched walls before meshing.\n";
+    return plan.connected?EXIT_SUCCESS:EXIT_FAILURE;
+  }
   if (command == "inspect") {
     return command_inspect(path);
   }
   if (command == "check") {
-    return command_check(path);
+    if (argc>4 || (argc==4 && argv[3]!="--product")) throw std::invalid_argument("check accepts only --product");
+    return command_check(path,argc==4);
   }
   if (command == "quality") {
     std::filesystem::path criteria_path;
@@ -325,16 +330,18 @@ int main(int argc, char** args) try {
       return EXIT_FAILURE;
     }
     int threads = 0;
+    bool product=false;
     meshflow::providers::Options opts;
     for(int i=4;i<argc;++i){
       if(argv[i]=="--port-front" && i+1<argc)opts.sites=args[++i];
       else if(argv[i]=="--trace-stages" && i+1<argc)opts.trace=args[++i];
+      else if(argv[i]=="--product")product=true;
       else if(argv[i]=="--no-optional-repair")opts.skip_joint=true;
       else if(argv[i]=="--threads") threads = thread_argument(argv, i, threads);
       else throw std::invalid_argument("unknown or incomplete run flag: "+argv[i]);
     }
     meshflow::providers::configure(std::move(opts));
-    return command_run(path, args[3], threads);
+    return command_run(path, args[3], threads, product);
   }
   if (command == "vtk" && argc == 4) {
     try {

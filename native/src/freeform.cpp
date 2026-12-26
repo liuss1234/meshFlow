@@ -1234,6 +1234,13 @@ void generate_freeform(const GeometryModel& model,const TessellatedGeometry& sur
     result.moved_interior_points=improve_interior(result.mesh);
   }
   if (graph) {
+    if (honey) {
+      // Seat first-row sites before choosing agglomeration partners. Keep
+      // the unseated joined topology observable even for repair-off runs.
+      providers::capture(result.mesh,"attached");
+      const int steps=place_first_row(result.mesh,recipe.polyhedral.max_faces);
+      backend::record(result,{{"first_row_spacing_steps",steps}});
+    }
     // Match only after joining: the thin outer prism, not a fictitious
     // boundary centroid, determines the actual interpolation weight.
     const auto before=result.mesh.cells.size();

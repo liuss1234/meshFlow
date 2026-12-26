@@ -378,6 +378,7 @@ std::size_t improve_planarity(PolyMesh& m) {
     return a < b;
   });
 
+  fv::Stencil support(m);
   std::size_t moved_points = 0;
   for (int sweep = 0; sweep < 2; ++sweep) {
   for (int v : order) {
@@ -858,6 +859,21 @@ std::size_t improve_planarity(PolyMesh& m) {
           set_position(start);
           continue;
         }
+        // Recompute the FV centre for the full cell star. Include boundary
+        // faces that did not move, because the owner centre did move.
+        auto refresh_support=[&]{
+          for (int i:flist) support.update_face(m,i);
+          for (int c:clist) support.update_cell(m,c);
+        };
+        refresh_support();
+        bool supported=true;
+        for (int c:clist) {
+          if (!(support.volumes[c]>0)) supported=false;
+          for (int i:m.cell_faces[c])
+            if (!(support.skew(m,i)<=q.skewness_fail)) {supported=false;break;}
+          if (!supported) break;
+        }
+        if (!supported) {set_position(start);refresh_support();continue;}
         cur = cand;
         cur_energy = checked;
         any = true;

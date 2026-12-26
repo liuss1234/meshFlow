@@ -13,6 +13,12 @@
 #include <stdexcept>
 
 #include <BRepAdaptor_Surface.hxx>
+#include <Precision.hxx>
+#include <BOPAlgo_Builder.hxx>
+#include <BRepAlgoAPI_Common.hxx>
+#include <nlohmann/json.hpp>
+#include <Standard_Failure.hxx>
+#include "meshflow/multi_region.hpp"
 #include <BRepBuilderAPI_MakeSolid.hxx>
 #include <BRepCheck_Analyzer.hxx>
 #include <BRepLib.hxx>
@@ -652,6 +658,117 @@ std::vector<GeometryModel> split_solid_models(const GeometryModel& model) {
     result.push_back(std::move(region));
   }
   return result;
+}
+
+std::string planar_contact_preview(const GeometryModel& model) {
+  using json = nlohmann::json;
+  const auto regions=split_solid_models(model);
+  json pairs=json::array(), failures=json::array();
+  std::vector<std::vector<TopoDS_Shape>> faces(regions.size());
+  for (size_t i=0; i<regions.size(); ++i) {
+    for (TopExp_Explorer it(regions[i].shape->shape(),TopAbs_FACE); it.More(); it.Next())
+      faces[i].push_back(it.Current());
+    if (faces[i].size()!=regions[i].faces.size()) throw std::runtime_error("CAD face order changed");
+  }
+  for (size_t i=0; i<regions.size(); ++i) for (size_t j=i+1; j<regions.size(); ++j) {
+    for (const auto& a:regions[i].faces) for (const auto& b:regions[j].faces) {
+      if (a.surface_type!="plane" || b.surface_type!="plane" ||
+          norm(cross(a.direction,b.direction))>1e-9 ||
+          std::abs(dot(a.direction,b.centroid-a.centroid))>Precision::Confusion()) continue;
+      bool disjoint=false;
+      for (int k=0;k<3;++k) disjoint |= a.bbox[k+3]<b.bbox[k] || b.bbox[k+3]<a.bbox[k];
+      if (disjoint) continue;
+      const auto& left=faces[i].at(a.id-1);
+      const auto& right=faces[j].at(b.id-1);
+      const bool same=left.Orientation()==right.Orientation();
+      if ((same?1.:-1.)*dot(a.direction,b.direction)>0) continue;
+      json entry={{"a",i+1},{"b",j+1},{"face_a",a.id},{"face_b",b.id},
+                  {"area_a",a.area},{"area_b",b.area}};
+      try {
+        BRepAlgoAPI_Common common;
+        TopTools_ListOfShape l,r; l.Append(left); r.Append(right);
+        common.SetArguments(l); common.SetTools(r);
+        common.SetNonDestructive(true); common.SetRunParallel(false); common.Build();
+        if (!common.IsDone() || common.HasErrors()) { failures.push_back(entry); continue; }
+        GProp_GProps p; BRepGProp::SurfaceProperties(common.Shape(),p);
+        const auto area=std::abs(p.Mass());
+        if (area>Precision::SquareConfusion()) {entry["overlap"]=area; pairs.push_back(entry);}
+      } catch (const Standard_Failure&) { failures.push_back(entry); }
+    }
+  }
+  return json{{"regions",regions.size()},{"units",model.unit_name},{"preview_only",true},
+    {"method","planar-trimmed-common"},{"overlaps",pairs},{"unresolved",failures}}.dump(2);
+}
+
+GeometryModel partition_solid_contacts(const GeometryModel& input) {
+  // General Fuse does not unite the fluids. It gives both sides the SAME
+  // trimmed OCCT face, including when several ports meet one large face.
+  const auto sources=split_solid_models(input);
+  if (sources.size()<2) throw std::invalid_argument("多区域预览需要至少两个实体");
+  try {
+    BOPAlgo_Builder partition;
+    partition.SetNonDestructive(true);
+    partition.SetRunParallel(false);
+    for (const auto& s:sources) partition.AddArgument(s.shape->shape());
+    partition.Perform();
+    if (partition.HasErrors()) {
+      std::ostringstream errors; partition.DumpErrors(errors);
+      throw std::runtime_error("OCCT 公共面分割失败："+errors.str());
+    }
+    BRep_Builder builder;
+    TopoDS_Compound ordered;
+    builder.MakeCompound(ordered);
+    TopTools_IndexedMapOfShape unique;
+    for (const auto& s:sources) {
+      const auto& original=s.shape->shape();
+      const auto& changed=partition.Modified(original);
+      if (partition.IsDeleted(original) || changed.Extent()>1)
+        throw std::invalid_argument("实体重叠或被切成多个体，不能作为接触面："+std::to_string(s.selected_solid));
+      const auto& solid=changed.IsEmpty()?original:changed.First();
+      if (solid.ShapeType()!=TopAbs_SOLID || unique.Contains(solid))
+        throw std::invalid_argument("实体重合或丢失，拒绝装配");
+      unique.Add(solid);
+      GProp_GProps props;
+      // Use the same adaptive quadrature on the two trimmed domains. The
+      // default fixed integration rule changes when a face is subdivided.
+      GProp_GProps reference;
+      const double e0=BRepGProp::VolumePropertiesGK(original,reference,1.e-9,true,true);
+      const double e1=BRepGProp::VolumePropertiesGK(solid,props,1.e-9,true,true);
+      if (!(e0>=0 && e1>=0)) throw std::runtime_error("Gauss-Kronrod volume integration failed");
+      const double expected=std::abs(reference.Mass());
+      const auto label=std::to_string(s.selected_solid);
+      if (!(expected>0) || !(std::abs(std::abs(props.Mass())-expected)<=1.e-7*expected))
+        throw std::runtime_error("分割后实体体积变化："+label+" "+std::to_string(expected)+" -> "+std::to_string(std::abs(props.Mass())));
+      if (!changed.IsEmpty() && !BRepCheck_Analyzer(solid).IsValid())
+        throw std::runtime_error("分割后实体拓扑校验失败："+label);
+      builder.Add(ordered,solid);
+    }
+    GeometryModel result;
+    result.source=input.source;
+    result.unit_name=input.unit_name;
+    result.length_unit=input.length_unit;
+    result.shape=std::make_shared<GeometryShape>(ordered);
+    populate_geometry_records(result,ordered,{});
+    return result;
+  } catch (const Standard_Failure& e) {
+    throw std::runtime_error(std::string("OCCT 接触分割：")+(e.GetMessageString()?e.GetMessageString():"unknown"));
+  }
+}
+
+// Verify that a geometric match is a shared face with opposite orientation,
+// not two unrelated faces with coincident bounding boxes and centroids.
+std::vector<std::vector<int>> shared_face_keys(const std::vector<GeometryModel>& regions) {
+  TopTools_IndexedMapOfShape map;
+  std::vector<std::vector<int>> keys;
+  for (const auto& s:regions) {
+    auto& ids=keys.emplace_back(1,0);
+    for (TopExp_Explorer it(s.shape->shape(),TopAbs_FACE);it.More();it.Next()) {
+      const auto& face=it.Current();
+      int id=map.Add(face);
+      ids.push_back(face.Orientation()==TopAbs_REVERSED?-id:id);
+    }
+  }
+  return keys;
 }
 
 TessellatedGeometry tessellate_geometry(const GeometryModel& model, double linear_deflection) {

@@ -1,4 +1,8 @@
 #include <QAction>
+#include <QDialog>
+#include <QTimer>
+#include <QTableWidget>
+#include "RegionPreview.hpp"
 #include <QComboBox>
 #include <QApplication>
 #include <QEventLoop>
@@ -211,10 +215,37 @@ int main(int argc, char** argv) {
     builder.Add(compound, left);
     builder.Add(compound, right);
     BRepTools::Write(compound, multi_input.string().c_str());
+    // The dialog is exercised as an actual modal widget. Saving an edited
+    // subset must not mesh it, nor leave an interface pointing to a hidden body.
+    const auto previewPath = directory / "preview";
+    const auto bodies = meshflow::load_geometry(multi_input,"m");
+    const auto plan = meshflow::prepare_multi_region(bodies,previewPath,"m");
+    QTimer::singleShot(0, &window, [&] {
+      auto* widget = QApplication::activeModalWidget();
+      if (!widget) widget = window.findChild<QDialog*>("regionPreview");
+      auto* settings = widget ? widget->findChild<QTableWidget*>("regionSettings") : nullptr;
+      auto* save = widget ? widget->findChild<QPushButton*>("saveRegionPlan") : nullptr;
+      expect(settings && save,"region preview opens before running");
+      if (settings && save) {
+        settings->item(1,0)->setCheckState(Qt::Unchecked);
+        settings->item(0,1)->setText("fluid_a");
+        save->click();
+      } else if (widget) widget->close();
+    });
+    const auto choice=editRegionPlan(&window,plan,regionPreviewMesh(bodies),{});
+    expect(!choice.generate && !choice.recipe.empty() && !fs::exists(previewPath/"manifest.json"),
+           "save region settings without meshing");
+    if (!choice.recipe.empty()) {
+      const auto selected=meshflow::parse_recipe(choice.recipe);
+      expect(selected.regions.size()==1 && selected.regions.front().name=="fluid_a" &&
+             selected.interfaces.empty(),"subset retains name but removes dropped contact");
+      for (const auto& sel:selected.regions.front().selections)
+        expect(sel.bc_type=="wall","orphan interface converted to named wall");
+    }
     const fs::path multi_parent = directory / "multi_out";
     fs::create_directories(multi_parent);
     expect(window.importMultiRegion(QString::fromStdString(multi_input.string()),
-                                    QString::fromStdString(multi_parent.string()), "m"),
+                                    QString::fromStdString(multi_parent.string()), "m", false),
            "multi-region import starts");
     const auto multi_deadline = std::chrono::steady_clock::now() + std::chrono::seconds(120);
     while (window.busy() && std::chrono::steady_clock::now() < multi_deadline) {

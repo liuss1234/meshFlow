@@ -27,6 +27,7 @@
 #include "meshflow/geometry.hpp"
 #include "meshflow/meshing.hpp"
 #include "meshflow/parallel.hpp"
+#include "meshflow/providers.hpp"
 #include "meshflow/recipe.hpp"
 
 namespace meshflow {
@@ -491,6 +492,27 @@ std::vector<std::string> collect_artifacts(const std::filesystem::path& path) {
 }  // namespace
 
 namespace {
+void name_patches(GeometryModel& model,const Recipe& recipe,
+                  const std::map<std::string,std::vector<int>>& resolved) {
+  std::map<int,std::string> aliases;
+  for (const auto& spec:recipe.selections) if (!spec.patch_name.empty()) {
+    const auto& ids=resolved.at(spec.name);
+    if (ids.size()!=1 || !aliases.emplace(ids.front(),spec.patch_name).second)
+      throw std::invalid_argument("patch_name 必须唯一指定一个 CAD 面："+spec.name);
+  }
+  if (aliases.empty()) return;
+  std::set<std::string> assigned,existing;
+  for (auto& face:model.faces) {
+    auto it=aliases.find(face.id);
+    if (it==aliases.end()) existing.insert(face.name);
+    else {
+      if (!assigned.insert(it->second).second) throw std::invalid_argument("重复边界名："+it->second);
+      face.name=it->second;
+    }
+  }
+  for (const auto& name:assigned) if (existing.contains(name))
+    throw std::invalid_argument("边界名与未改名的 CAD 面冲突："+name);
+}
 RunResult run_multiregion_impl(const std::filesystem::path& recipe_path, const Recipe& recipe,
                                const std::filesystem::path& output_directory);
 }  // namespace
@@ -512,8 +534,9 @@ RunResult run_recipe(const std::filesystem::path& recipe_path,
     geometry_path = recipe_path.parent_path() / geometry_path;
   }
 
-  const GeometryModel model = load_geometry(geometry_path, recipe.units,recipe.geometry->solid_id,recipe.geometry->bounded_faces);
+  GeometryModel model = load_geometry(geometry_path, recipe.units,recipe.geometry->solid_id,recipe.geometry->bounded_faces);
   const std::map<std::string, std::vector<int>> resolved = resolve_selections(model, recipe);
+  name_patches(model,recipe,resolved);
   MeshResult result;
   CheckReport checked;
   bool have_checked = false;
@@ -560,6 +583,7 @@ RunResult run_recipe(const std::filesystem::path& recipe_path,
     try {
       MeshResult retried;
       CheckReport retried_quality;
+      providers::TraceScope retry_trace("refinement");
       generate_checked(refined,retried,retried_quality);
       result=std::move(retried);
       checked=std::move(retried_quality);
@@ -612,6 +636,9 @@ RunResult run_recipe(const std::filesystem::path& recipe_path,
         " mm，剩余间隙 "+std::to_string(p.remaining_gap_m*1000)+" mm");
   }
   run.quality = checked;
+  const auto product=product_report(result.mesh,checked);
+  run.product_status=product.status;
+  write_text(output_directory/"product_checks.json",product.to_json());
   write_text(output_directory / "quality_checks.json", run.quality.to_json());
   write_text(output_directory / "quality.json", mesh_quality_json(run.quality).dump(2));
 
@@ -664,9 +691,11 @@ RunResult run_recipe(const std::filesystem::path& recipe_path,
         write_cgns(result.mesh, target, mode);
         export_paths.push_back(utf8(target));
       } catch (const std::exception& error) {
+        run.exports_complete=false;
         run.warnings.push_back(spec.format + " export skipped: " + error.what());
       }
     } else {
+      run.exports_complete=false;
       run.warnings.push_back("export format '" + spec.format + "' is not implemented yet");
     }
   }
@@ -710,6 +739,7 @@ RunResult run_recipe(const std::filesystem::path& recipe_path,
   }
   artifacts.push_back(utf8((output_directory / "quality.json")));
   artifacts.push_back(utf8((output_directory / "quality_checks.json")));
+  artifacts.push_back(utf8(output_directory/"product_checks.json"));
   artifacts.push_back(utf8((output_directory / "names.json")));
   artifacts.push_back(utf8((output_directory / "recipe.json")));
   std::sort(artifacts.begin(), artifacts.end());
@@ -726,7 +756,9 @@ RunResult run_recipe(const std::filesystem::path& recipe_path,
   json manifest;
   manifest["schema_version"] = "1.0";
   manifest["job_id"] = run.job_id;
-  manifest["status"] = run.quality.pass ? "ok" : "quality_failed";
+  manifest["exports_complete"]=run.exports_complete;
+  manifest["product_status"]=run.product_status;
+  manifest["status"] = !run.exports_complete ? "export_failed" : run.quality.pass ? "ok" : "quality_failed";
   manifest["quality_status"] = run.quality.status;
   manifest["units"] = run.units;
   manifest["versions"] = json{{"meshflow", "0.1.0-native"},
@@ -766,7 +798,7 @@ RunResult run_recipe(const std::filesystem::path& recipe_path,
   manifest["warnings"] = run.warnings;
   write_text(output_directory / "manifest.json", manifest.dump(2));
 
-  run.ok = run.quality.pass;
+  run.ok = run.quality.pass && run.exports_complete;
   return run;
 }
 
@@ -817,6 +849,7 @@ std::filesystem::path region_geometry_path(const std::filesystem::path& recipe_p
 struct LayerRemap {
   std::map<std::vector<int>,int> depths;
   std::set<int> transitions;
+  std::map<std::vector<int>,std::vector<int>> stacks;
   int requested=0;
   void collect(const PolyMesh& src,const std::vector<int>* remap=nullptr,int offset=0) {
     if (src.layer_depths.empty()) return;
@@ -827,6 +860,10 @@ struct LayerRemap {
       auto key=src.faces.at(i).nodes;
       if (remap) for (int& id:key) id=remap->at(id);
       std::sort(key.begin(),key.end());
+      if (auto it=src.polygon_stacks.find(i); it!=src.polygon_stacks.end()) {
+        auto& column=stacks[key];
+        for (int cell:it->second.cells) column.push_back(cell+offset);
+      }
       if (!depths.emplace(key,d).second) throw std::runtime_error("装配后生长面重叠");
     }
     for (int c:src.transition_cells) transitions.insert(c+offset);
@@ -841,6 +878,14 @@ struct LayerRemap {
     }
     if (depths.size()!=dst.layer_depths.size()) throw std::runtime_error("自由曲面生长壁不能作为区域交界面");
     dst.requested_layers=requested;dst.transition_cells=transitions;
+    rebuild_layer_columns(dst);
+    if (dst.polygon_stacks.size()!=stacks.size()) throw std::runtime_error("装配前后多边形层柱数不同");
+    for (const auto& [wall,column]:dst.polygon_stacks) {
+      auto key=dst.faces.at(wall).nodes;
+      std::sort(key.begin(),key.end());
+      if (!stacks.contains(key) || stacks.at(key)!=column.cells)
+        throw std::runtime_error("装配后多边形柱不再连接原层单元");
+    }
   }
 };
 
@@ -882,6 +927,8 @@ std::map<std::pair<std::string, std::string>, std::string> label_interface_patch
           cad_name = patch_name;
         }
       }
+      if (patch_types.contains(patch_name) && !cad_names.contains(patch_name))
+        throw std::runtime_error("interface label conflicts with boundary: "+patch_name);
       patch_types[patch_name] = {"patch", "interface"};
     }
     LayerRemap plan; plan.collect(region.mesh);
@@ -1527,7 +1574,18 @@ RunResult run_multiregion_impl(const std::filesystem::path& recipe_path, const R
     region.geometry_path = region_geometry_path(recipe_path, region_spec);
     region.model = load_geometry(region.geometry_path, recipe.units,region_spec.geometry.solid_id,region_spec.geometry.bounded_faces);
     region.resolved = resolve_selections(region.model, region.recipe);
-    region.result = generate_mesh(region.model, region.recipe, region.resolved);
+    name_patches(region.model,region.recipe,region.resolved);
+    providers::TraceScope trace("region-"+std::to_string(region_order.size()+1));
+    try {
+      region.result = generate_mesh(region.model, region.recipe, region.resolved);
+    } catch (const std::exception& e) {
+      std::filesystem::create_directories(output_directory);
+      json record={{"region",region.name},{"solid_id",region_spec.geometry.solid_id},
+        {"bounded_faces",region_spec.geometry.bounded_faces},{"fallback",false},
+        {"error",e.what()},{"recipe_sha256",sha256_file(recipe_path)}};
+      write_text(output_directory/"backend_failure.json",record.dump(2,' ',false,json::error_handler_t::replace));
+      throw std::runtime_error(region.name+": "+e.what());
+    }
     region.mesh = std::move(region.result.mesh);
     region.polymesh_dir = output_directory / "regions" / region_spec.name / "constant" / "polyMesh";
     run.warnings.insert(run.warnings.end(), region.result.warnings.begin(),
@@ -1637,6 +1695,7 @@ RunResult run_multiregion_impl(const std::filesystem::path& recipe_path, const R
           write_cgns(regions.at(name).mesh, path, mode);
           artifact_paths.push_back(utf8(path));
         } catch (const std::exception& error) {
+          run.exports_complete=false;
           run.warnings.push_back(spec.format + " export for region '" + name +
                                  "' skipped: " + error.what());
         }
@@ -1652,6 +1711,7 @@ RunResult run_multiregion_impl(const std::filesystem::path& recipe_path, const R
         artifact_paths.push_back(utf8(path));
       }
     } else {
+      run.exports_complete=false;
       run.warnings.push_back("export format '" + spec.format +
                              "' is not implemented for multi-region cases");
     }
@@ -1659,10 +1719,19 @@ RunResult run_multiregion_impl(const std::filesystem::path& recipe_path, const R
 
   json quality;
   json region_quality = json::object();
+  json products;
+  run.product_status="ok";
+  auto record_product=[&](const std::string& name,const PolyMesh& mesh,const CheckReport& native) {
+    const auto product=product_report(mesh,native);
+    products[name]=json::parse(product.to_json());
+    if (!product.pass || (product.status=="warning" && run.product_status=="ok")) run.product_status=product.status;
+  };
   for (const std::string& name : region_order) {
     const auto& region=regions.at(name);
     const int target=region.result.prisms?static_cast<int>(region.result.prisms->heights_m.size()):-1;
-    region_quality[name]=mesh_quality_json(check_result_quality(region.mesh, region.result, region.recipe, target));
+    auto checked=check_result_quality(region.mesh,region.result,region.recipe,target);
+    region_quality[name]=mesh_quality_json(checked);
+    record_product("region:"+name,region.mesh,checked);
   }
   quality["regions"] = region_quality;
   json interface_quality = json::object();
@@ -1682,7 +1751,9 @@ RunResult run_multiregion_impl(const std::filesystem::path& recipe_path, const R
     }
   }
   if (assembly.has_value()) {
-    quality["assembly"] = mesh_quality_json(check_mesh(assembly->mesh));
+    auto checked=check_mesh(assembly->mesh);
+    quality["assembly"] = mesh_quality_json(checked);
+    record_product("assembly",assembly->mesh,checked);
     if (!quality["assembly"]["pass"].get<bool>()) {
       quality_pass = false;
       run.quality.status = "failed";
@@ -1696,6 +1767,10 @@ RunResult run_multiregion_impl(const std::filesystem::path& recipe_path, const R
     for (const auto& region:region_quality) if (region["status"]=="warning") run.quality.status="warning";
     if (assembly && quality["assembly"]["status"]=="warning") run.quality.status="warning";
   }
+  if (!run.quality.pass) run.product_status="failed";
+  products["product_status"]=run.product_status;
+  write_text(output_directory/"product_checks.json",products.dump(2));
+  artifact_paths.push_back(utf8(output_directory/"product_checks.json"));
   quality["status"]=run.quality.status;
   write_text(output_directory / "quality.json", quality.dump(2));
 
@@ -1782,7 +1857,9 @@ RunResult run_multiregion_impl(const std::filesystem::path& recipe_path, const R
   json manifest;
   manifest["schema_version"] = "1.0";
   manifest["job_id"] = run.job_id;
-  manifest["status"] = run.quality.pass ? "ok" : "quality_failed";
+  manifest["exports_complete"]=run.exports_complete;
+  manifest["product_status"]=run.product_status;
+  manifest["status"] = !run.exports_complete ? "export_failed" : run.quality.pass ? "ok" : "quality_failed";
   manifest["quality_status"] = run.quality.status;
   manifest["units"] = run.units;
   std::string gmsh_version = "not called";
@@ -1809,7 +1886,7 @@ RunResult run_multiregion_impl(const std::filesystem::path& recipe_path, const R
   manifest["warnings"] = run.warnings;
   write_text(output_directory / "manifest.json", manifest.dump(2));
 
-  run.ok = run.quality.pass;
+  run.ok = run.quality.pass && run.exports_complete;
   return run;
 }
 

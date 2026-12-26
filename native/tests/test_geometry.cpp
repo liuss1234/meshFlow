@@ -674,6 +674,21 @@ void test_multi_region_plan() {
   expect(BRepTools::Write(chain, chain_path.string().c_str()), "multi-region: write chain");
   const auto chain_model = meshflow::load_geometry(chain_path, "mm");
   const auto chain_regions = meshflow::split_solid_models(chain_model);
+  // A partial interface and a second disjoint port on the same original face.
+  TopoDS_Compound partial;
+  builder.MakeCompound(partial);
+  builder.Add(partial, BRepPrimAPI_MakeBox(gp_Pnt(0,0,0),gp_Pnt(10,10,10)).Shape());
+  builder.Add(partial, BRepPrimAPI_MakeBox(gp_Pnt(10,0,0),gp_Pnt(20,5,10)).Shape());
+  builder.Add(partial, BRepPrimAPI_MakeBox(gp_Pnt(10,7,0),gp_Pnt(20,10,10)).Shape());
+  auto ports=directory/"ports.brep";
+  expect(BRepTools::Write(partial,ports.string().c_str()),"write one-to-many port model");
+  auto split=meshflow::prepare_multi_region(meshflow::load_geometry(ports,"mm"),directory/"plan","mm");
+  expect(split.connected && split.interfaces.size()==2,"partial contact is not an all-wall mesh");
+  double overlap=0;
+  for (const auto& x:split.interfaces) overlap+=x.area;
+  expect(std::abs(overlap-80)<1e-8,"50 + 30 mm2 ports; remaining 20 mm2 is wall");
+  auto ordered=meshflow::split_solid_models(meshflow::load_geometry(directory/"plan"/"partition.brep","mm"));
+  expect(ordered.size()==3 && ordered[0].faces.size()==8,"residual wall remains a separate face");
   const auto chain_plan = meshflow::plan_multi_region(
       chain_regions, {"left", "middle", "right"}, chain_path.string(), "mm");
   expect(chain_plan.interfaces.size() == 2, "multi-region: chain has two interfaces");

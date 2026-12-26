@@ -342,6 +342,16 @@ class WallPacking {
           }
         }
         if (!ok) continue;
+        // A tall roof of triangles against one donor is still only one
+        // neighbour. Backtrack before committing a rank-deficient collar.
+        fv::DirectionRank span;
+        span.add(top.center-collar.center);
+        for (int i:ids) {
+          const int donor=other(cols[i].cap,cols[i].cells.back());
+          auto it=std::find(affected.begin(),affected.end(),donor);
+          if (it!=affected.end()) span.add(trial[it-affected.begin()].center-collar.center);
+        }
+        if (span.rank<3) continue;
         int newcell = int(parent.size());
         parent.push_back(newcell);
         mass.push_back(collar);
@@ -761,6 +771,14 @@ class WallPacking {
         for(const auto& [c,b]:trial)
           if(!projected(skin[c],b.mean,projected_trial[c]))return false;
         auto center=[&](int c){return cavity.contains(c)?projected_trial.at(c):fv_centers.at(c);};
+        if (!direct) {
+          fv::DirectionRank span;
+          for (const auto& face:pending) {
+            if (face.owner==next) span.add(center(face.neighbour)-center(next));
+            else if (face.neighbour==next) span.add(center(face.owner)-center(next));
+          }
+          if (span.rank<3) return false;
+        }
         auto supported=[&](const Face& f,bool existing=false){
           auto geom=face_geometry(m.points,f.nodes);
           geom.centroid=fv::area_center(m,f.nodes,geom);

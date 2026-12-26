@@ -142,6 +142,7 @@ struct CheckReport {
   bool pass = true;
   // 空：常规检查；dualized-polyhedra：gmsh BoundaryLayer → DualMesh 实验路径。
   std::string layer_mode;
+  std::string fv_diagnostics; // populated only by the final FV gate
   Criteria criteria;
   TopologySummary topology;
   Metrics metrics;
@@ -154,6 +155,10 @@ struct CheckReport {
   std::string to_json() const;
   std::string format_text() const;
 };
+
+// Evaluate the same final cell-centre support and interior stencil gate
+// for generation, explicit CLI checks and the interactive zone inspector.
+CheckReport product_report(const PolyMesh& mesh, CheckReport native);
 
 CheckReport check_mesh(const PolyMesh& mesh, const Criteria& criteria = Criteria{},
                        int target_layers=0,const std::vector<std::string>& walls={});

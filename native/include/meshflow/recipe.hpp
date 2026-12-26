@@ -28,6 +28,7 @@ struct Selection {
   Selector selector;
   std::string patch_type = "wall";
   std::string bc_type = "generic";
+  std::string patch_name;  // optional single CAD face alias, not a grouping instruction
 };
 
 struct LocalSizing {

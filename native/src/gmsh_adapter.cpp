@@ -548,6 +548,15 @@ std::map<int, int> prepare_gmsh(const GeometryModel& model, const Recipe& recipe
     std::vector<std::pair<int, int>> imported;
     gmsh::model::occ::importShapes(temporary.path.string(), imported, true);
     gmsh::model::occ::synchronize();
+    // Extracted volumes are already validated in OCCT. A second global heal or
+    // defeature here may sew across a periodic seam, discard a sized face or
+    // change the opposite side of an interface behind the recipe's back.
+    const bool preserve_topology = model.selected_solid > 0 || !model.bounded_faces.empty();
+    if (preserve_topology) {
+      backend::record(result, {{"cad_preprocess", "preserve-selected-solid"},
+                               {"cad_solid_id",model.selected_solid},
+                               {"cad_bounded_faces",model.bounded_faces}});
+    } else {
     auto count_entities = [](int dim) {
       gmsh::vectorpair entities;
       gmsh::model::getEntities(entities, dim);
@@ -714,6 +723,7 @@ std::map<int, int> prepare_gmsh(const GeometryModel& model, const Recipe& recipe
       backend::record(result, {{"minimum_circle_points", "3"},
                                {"residual_tiny_surfaces", std::to_string(residual_tiny)}});
     }
+  }
   } catch (const std::exception& error) {
     throw std::runtime_error(std::string("gmsh import failed: ") + error.what());
   }
@@ -881,11 +891,27 @@ void visit_surface_faces(const NodeIndex& node_index, VisitTri visit_tri, VisitQ
   }
 }
 TessellatedGeometry surface_from_gmsh(const std::map<int,int>& mapping) {
-  gmsh::model::mesh::generate(2);
+  try {
+    gmsh::model::mesh::generate(2);
+  } catch (const std::exception& error) {
+    std::string why = error.what();
+    try {
+      gmsh::vectorpair entities;
+      gmsh::model::mesh::getLastEntityError(entities);
+      for (const auto& [dim,tag] : entities) {
+        why += " dim=" + std::to_string(dim) + " tag=" + std::to_string(tag);
+        if (dim == 2 && mapping.contains(tag)) why += " CAD=" + std::to_string(mapping.at(tag));
+      }
+      std::vector<std::size_t> nodes;
+      gmsh::model::mesh::getLastNodeError(nodes);
+      for (auto id : nodes) why += " node=" + std::to_string(id);
+    } catch (const std::exception&) { why += " (Gmsh diagnostics unavailable)"; }
+    throw std::runtime_error(why);
+  }
   TessellatedGeometry surface;
   const auto nodes = read_nodes(surface.vertices);
   auto add_triangle = [&](int tag, int a, int b, int c) {
-    if (!mapping.contains(tag)) throw std::runtime_error("面网格与 CAD 未能一一对应");
+    if (!mapping.contains(tag)) throw std::runtime_error("面网格与 CAD 未能一一对应，Gmsh tag=" + std::to_string(tag));
     const auto u=surface.vertices[b]-surface.vertices[a],v=surface.vertices[c]-surface.vertices[a];
     if (!(norm(cross(u,v))>1e-12*std::max(dot(u,u),dot(v,v))))
       throw std::runtime_error("CAD 面 "+std::to_string(mapping.at(tag))+" 的三角形退化，请局部细化或修复几何");

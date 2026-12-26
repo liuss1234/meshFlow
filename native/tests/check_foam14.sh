@@ -40,6 +40,7 @@ EOF
 printf 'model,mode,exit,verdict\n' > "$out/results.csv"
 checked=0
 failed=0
+missing=0
 for id in {01..13}; do
   models=("$batch"/"$id"-*)
   [[ ${#models[@]} == 1 && -d ${models[0]} ]] || exit 5
@@ -48,7 +49,12 @@ for id in {01..13}; do
   for mode in poly prism; do
     src=${models[0]}/$mode/mesh/constant/polyMesh
     path=$out/$model-$mode.log
-    cp -- "$src"/{points,faces,owner,neighbour,boundary} "$work/constant/polyMesh/"
+    if ! cp -- "$src"/{points,faces,owner,neighbour,boundary} "$work/constant/polyMesh/" 2>"$path"; then
+      # Never run checkMesh on stale files after a missing or partial generation.
+      ((++missing))
+      printf '%s,%s,2,missing\n' "$model" "$mode" | tee -a "$out/results.csv"
+      continue
+    fi
     rc=0; checkMesh -case "$work" -constant -noFunctionObjects -nonOrthThreshold 65 > "$path" 2>&1 || rc=$?
     verdict=failed
     if [[ $rc == 0 ]] && grep -Eq '^[[:space:]]*Mesh OK\.[[:space:]]*$' "$path" &&
@@ -61,5 +67,5 @@ for id in {01..13}; do
     printf '%s,%s,%d,%s\n' "$model" "$mode" "$rc" "$verdict" | tee -a "$out/results.csv"
   done
 done
-printf 'OpenFOAM %s: %d/%d passed\n' "$WM_PROJECT_VERSION" "$((checked-failed))" "$checked"
+printf 'OpenFOAM %s: %d/%d passed; %d missing\n' "$WM_PROJECT_VERSION" "$((checked-failed))" "$checked" "$missing"
 [[ $checked == 26 && $failed == 0 ]]

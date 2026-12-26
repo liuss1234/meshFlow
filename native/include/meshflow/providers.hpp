@@ -43,5 +43,14 @@ struct Options {
 };
 void configure(Options);
 const Options& options();
+class TraceScope {
+ public:
+  explicit TraceScope(const std::string& child);
+  ~TraceScope();
+  TraceScope(const TraceScope&) = delete;
+  TraceScope& operator=(const TraceScope&) = delete;
+ private:
+  std::filesystem::path previous_;
+};
 void capture(const PolyMesh&, const std::string& stage);
 }  // namespace meshflow::providers

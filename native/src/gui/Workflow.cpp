@@ -235,7 +235,7 @@ Workflow::Workflow(QWidget* parent) : QWidget(parent) {
   units_->setObjectName("geometryUnits");
   units_->addItems({"mm", "cm", "m", "in"});
   form->addRow("长度单位", units_);
-  form->addRow(note("导入已封闭的单个流体体积。STEP 自动换算为 mm，BREP 按所选单位读取。多区域请使用运行配方。"));
+  form->addRow(note("导入封闭流体体积。STEP 自动换算为 mm，BREP 按所选单位读取。多实体可预览接触面并分区设定。"));
   connect(path_, &QLineEdit::textChanged, this, [this](const QString& path) {
     const bool step = path.endsWith(".step", Qt::CaseInsensitive) || path.endsWith(".stp", Qt::CaseInsensitive);
     if (step) units_->setCurrentIndex(0);
@@ -644,7 +644,7 @@ void Workflow::refresh() {
   else if (step > next_) reason = "请先完成：" + names.at(next_);
   else if (!available) reason = "回退后，下游任务需重新执行。";
   else if (step == Describe && !closed_) reason = "检测到开放边或非流形边，无法作为水密流体域。";
-  else if (step == Describe && solids_ != 1) reason = "此流程需要单个封闭实体。多区域请使用运行配方。";
+  else if (step == Describe && solids_ != 1) reason = "此流程需要单个封闭实体。多区域请从「多区域网格」预览接口。";
   else if (step == Quality && !passed_ && !quality_->text().isEmpty()) reason = "未通过硬阈值，请检查质量报告。";
   notice_->setText(reason);
   notice_->setVisible(!reason.isEmpty());
@@ -777,6 +777,7 @@ void Workflow::imported(const meshflow::GeometryModel& model,const QString& sour
   for(auto* field:{maximum_,minimum_})field->setSuffix(" "+model_units_);
   grade_size_->setChecked(false); size_growth_->setValue(1.10);
   walls_->clear(); layers_->setCurrentIndex(0); grow_->setCurrentIndex(0);
+  patch_names_.clear();
   layer_surface_={}; layer_model_=model; layer_model_.shape.reset();
   curved_walls_=std::any_of(model.faces.begin(),model.faces.end(),[](const auto& f){return f.surface_type!="plane";});
   if (curved_walls_) grow_->setCurrentIndex(1);
@@ -979,8 +980,10 @@ QString Workflow::recipeText() const {
     const QString bc = codes[type];
     const QString patch = bc == "wall" || bc == "symmetry" ? bc : QString("patch");
     const auto name = bc + "_" + QString::number(id);
-    selections.append(QJsonObject{{"name", name}, {"selector", QJsonObject{{"kind","cad_face"},{"face_id",id}}},
-                                  {"patch_type", patch},{"bc_type",bc}});
+    QJsonObject selection{{"name", name}, {"selector", QJsonObject{{"kind","cad_face"},{"face_id",id}}},
+                          {"patch_type",patch},{"bc_type",bc}};
+    if (auto it=patch_names_.find(id); it!=patch_names_.end()) selection["patch_name"]=it->second;
+    selections.append(selection);
     if (!text.isEmpty()) local.append(QJsonObject{{"selection",name},{"size",text.toDouble()}});
   }
   QJsonObject geometry{{"path",input_}};
@@ -1180,6 +1183,7 @@ void Workflow::renameFaces(const std::vector<std::pair<int, QString>>& renames) 
   for (auto& face : layer_model_.faces) {
     const auto found = names.find(face.id);
     if (found == names.end()) continue;
+    patch_names_[face.id]=found->second;
     face.name = found->second.toStdString();
     QString text = found->second;
     if (face.radius > 0) text += QString("  ·  R%1").arg(face.radius, 0, 'g', 6);

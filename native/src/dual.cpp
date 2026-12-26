@@ -362,7 +362,7 @@ std::vector<std::vector<int>> split_twisted_loop(const std::vector<Vec3>& points
 }
 
 // 在 guarded_dual 收敛后处理残余凹扭转面，避免影响保护点集合的迭代决策。
-PolyMesh split_twisted_faces(PolyMesh mesh) {
+PolyMesh split_twisted_faces(PolyMesh mesh,const fv::Stencil& support) {
   struct Split {
     std::vector<int> original;
     std::vector<std::vector<int>> parts;
@@ -380,6 +380,28 @@ PolyMesh split_twisted_faces(PolyMesh mesh) {
     const Face& f=mesh.faces[fi];
     auto parts=split_twisted_loop(mesh.points,f.nodes);
     if (parts.empty()) continue;
+    // A diagonal is not safe just because both subloops wind correctly:
+    // a new plane can cut through one of the two volume centres.
+    const auto mean=[&](int c){Vec3 p;for(int v:mesh.cells[c].nodes)p+=mesh.points[v];return p/mesh.cells[c].nodes.size();};
+    const double min_weight=Criteria{}.min_face_weight;
+    bool legal=true;
+    for (const auto& part:parts) {
+      auto g=face_geometry(mesh.points,part);
+      auto valid=[&](Vec3 a,Vec3 b,bool projected){
+        const Vec3 offset=g.centroid-a;
+        const double h=dot(g.normal,offset);
+        if (!(h>0)) return false;
+        if (f.neighbour<0) return !projected || fv::relative_skew(mesh,part,g,offset-g.normal*h,.4*h)<Criteria{}.skewness_fail;
+        const auto d=b-a;
+        const double height=dot(g.normal,d);
+        return height>0 && std::min(h,height-h)>=min_weight*height &&
+          (!projected || fv::relative_skew(mesh,part,g,offset-d*(h/height),.2*norm(d))<Criteria{}.skewness_fail);
+      };
+      if (!valid(mean(f.owner),f.neighbour<0?Vec3{}:mean(f.neighbour),false)) {legal=false;break;}
+      g.centroid=fv::area_center(mesh,part,g);
+      if (!valid(support.centres[f.owner],f.neighbour<0?Vec3{}:support.centres[f.neighbour],true)) {legal=false;break;}
+    }
+    if (!legal) continue;
     std::vector<int> key=f.nodes;
     std::sort(key.begin(),key.end());
     Split info;
@@ -493,13 +515,16 @@ PolyMesh guarded_dual(const PolyMesh& primal,std::size_t& blocked,
       if(f.neighbour<0 && crossed_planar_ring(m.points,f.nodes,t.faces[i].normal)){
         crossed=true;protect(f.owner);
       }
+      // Do not clip two otherwise active stars just because the primal
+      // vertex mean is a poor centre. On thin curved bodies this seeds a
+      // cascade of residual cells. Use the measured face support below.
       if ((pass || f.neighbour<0) && t.skew(m,i)>limits.skewness_fail-.05) {
         protect(f.owner); protect(f.neighbour);
       }
     }
     if(pass==max_rebuilds){
       if(crossed)throw std::runtime_error("dual leaves a crossed planar boundary ring after rebuild");
-      return split_twisted_faces(std::move(m));
+      return split_twisted_faces(std::move(m),t);
     }
     if (pass) {
       std::vector<int> residual;
@@ -533,7 +558,7 @@ PolyMesh guarded_dual(const PolyMesh& primal,std::size_t& blocked,
     const auto count=std::size_t(std::count(guard.begin(),guard.end(),true));
     if(count==blocked){
       if(crossed)throw std::runtime_error("unable to protect crossed planar boundary ring");
-      return split_twisted_faces(std::move(m));
+      return split_twisted_faces(std::move(m),t);
     }
     blocked=count;
   }

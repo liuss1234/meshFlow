@@ -2,6 +2,7 @@
 #include "meshflow/parallel.hpp"
 #include <future>
 #include "boundary_ring.hpp"
+#include "fv_stencil.hpp"
 #include "spatial_grid.hpp"
 
 #include <algorithm>
@@ -1262,10 +1263,83 @@ CheckReport check_mesh(const PolyMesh& mesh, const Criteria& criteria,int target
   return report;
 }
 
+CheckReport product_report(const PolyMesh& mesh, CheckReport report) {
+  if (!report.fv_diagnostics.empty()) return report;
+  const fv::Stencil stencil(mesh);
+  json extra;
+  const double limit=report.criteria.skewness_fail;
+  bool skew_ok=true;
+  auto fail=[&](const std::string& check,double threshold,double value,int count,std::vector<int> sample) {
+    report.violations.push_back({check,"error",threshold,value,"",count,std::move(sample)});
+    report.pass=false;
+    report.status="failed";
+  };
+  for (bool boundary:{false,true}) {
+    double worst=0;
+    int id=-1,count=0,invalid=0;
+    std::vector<int> high,unsupported;
+    for (int i=0;i<int(mesh.faces.size());++i) {
+      if ((mesh.faces[i].neighbour<0)!=boundary) continue;
+      const double v=stencil.skew(mesh,i);
+      if (!std::isfinite(v)) {
+        ++invalid;
+        if (unsupported.size()<16) unsupported.push_back(i);
+        continue;
+      }
+      if (v>limit) {
+        ++count;
+        if (high.size()<16) high.push_back(i);
+      }
+      if (v>worst) {worst=v;id=i;}
+    }
+    const std::string label=boundary?"boundary":"internal";
+    extra[label]={{"maximum",worst},{"worst_face",id},{"over_limit",count},{"invalid",invalid},
+                  {"over_limit_sample",high},{"invalid_sample",unsupported}};
+    if (count) fail("fv_"+label+"_skew",limit,worst,count,high);
+    if (invalid) fail("fv_"+label+"_support",0,invalid,invalid,unsupported);
+    skew_ok &= !count && !invalid;
+  }
+  // Purely internal cells must span 3D without inventing boundary samples.
+  // Boundary cells require a BC-specific stencil and are not counted here.
+  int audited=0,deficient=0;
+  std::vector<int> sample;
+  json defects=json::array();
+  for (int c=0;c<int(mesh.cell_faces.size());++c) {
+    fv::DirectionRank span;
+    bool interior=true;
+    for (int j:mesh.cell_faces[c]) {
+      const auto& f=mesh.faces[j];
+      if (f.neighbour<0) {interior=false;break;}
+      const int d=f.owner==c?f.neighbour:f.owner;
+      if (span.rank<3) span.add(stencil.centres[d]-stencil.centres[c]);
+    }
+    if (!interior) continue;
+    ++audited;
+    if (span.rank==3) continue;
+    ++deficient;
+    if (sample.size()>=32) continue;
+    sample.push_back(c);
+    std::set<int> neighbours;
+    for (int j:mesh.cell_faces[c]) {
+      const auto& f=mesh.faces[j];
+      neighbours.insert(f.owner==c?f.neighbour:f.owner);
+    }
+    defects.push_back({{"cell",c},{"rank",span.rank},{"faces",mesh.cell_faces[c].size()},{"neighbours",neighbours}});
+  }
+  if (deficient) fail("fv_interior_rank_deficient",0,deficient,deficient,sample);
+  extra["threshold"]=limit;
+  extra["pass"]=skew_ok;
+  extra["external_verdict"]="not_evaluated";
+  report.fv_diagnostics=json{{"fv_skew",extra},{"fv_stencil",{{"interior_cells",audited},
+    {"deficient",deficient},{"sample",defects},{"direction_tolerance",1.e-10}}}}.dump();
+  return report;
+}
+
 std::string CheckReport::to_json() const {
   json root;
   root["status"] = status;
   root["pass"] = pass;
+  if (!fv_diagnostics.empty()) root.update(json::parse(fv_diagnostics));
   if (!layer_mode.empty()) root["layer_mode"] = layer_mode;
 
   json criteria_json;

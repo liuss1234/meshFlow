@@ -162,6 +162,14 @@ void configure(Options o){
   policy=std::move(o);
 }
 const Options& options(){return policy;}
+TraceScope::TraceScope(const std::string& child):previous_(policy.trace) {
+  if (previous_.empty()) return;
+  auto next=previous_/child;
+  if (child.empty() || child=="." || child==".." || fs::path(child).has_parent_path() || !fs::create_directory(next))
+    throw std::invalid_argument("use a fresh stage trace subdirectory");
+  policy.trace=std::move(next);
+}
+TraceScope::~TraceScope(){policy.trace=std::move(previous_);}
 void capture(const PolyMesh& m,const std::string& stage){
   if(policy.trace.empty())return;
   auto out=policy.trace/stage;
